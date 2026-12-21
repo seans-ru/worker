@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -15,6 +16,48 @@ import (
 	"strings"
 	"time"
 )
+
+// MaxSinglePartBytes is the buckets.ru single-part PUT safety ceiling (120 MiB).
+// Objects strictly below this limit avoid CreateMultipartUpload (403 on buckets.ru).
+const MaxSinglePartBytes int64 = 120 << 20
+
+// AssertMaxFileSize verifies every regular file under dir does not exceed maxBytes.
+func AssertMaxFileSize(dir string, maxBytes int64) error {
+	if maxBytes <= 0 {
+		return nil
+	}
+	var oversized string
+	var oversizedSize int64
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if info.Size() > maxBytes {
+			rel, rerr := filepath.Rel(dir, p)
+			if rerr != nil {
+				rel = p
+			}
+			oversized = filepath.ToSlash(rel)
+			oversizedSize = info.Size()
+			return fs.SkipAll
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("assert max file size in %s: %w", dir, err)
+	}
+	if oversized != "" {
+		return fmt.Errorf("file %s (%d bytes) exceeds single-part S3 limit of %d bytes", oversized, oversizedSize, maxBytes)
+	}
+	return nil
+}
 
 // Uploader handles S3 uploads via rclone.
 type Uploader struct {
@@ -73,6 +116,131 @@ type TransferStats struct {
 	Percent          float64
 	SpeedBps         int64
 	ETASeconds       int64
+}
+
+// Copy copies files from localDir to destPrefix using rclone copy (preserving local files).
+// Runs AssertMaxFileSize(localDir, MaxSinglePartBytes) before invoking rclone to prevent 403 multipart errors.
+func (u *Uploader) Copy(ctx context.Context, localDir, destPrefix string, transfers, maxAttempts int, logFile string) error {
+	return u.CopyWithExclude(ctx, localDir, destPrefix, "", transfers, maxAttempts, logFile)
+}
+
+// CopyWithExclude copies files from localDir to destPrefix excluding paths matching excludePattern
+// (e.g. "manifest.json" so manifest.json is uploaded strictly last).
+func (u *Uploader) CopyWithExclude(ctx context.Context, localDir, destPrefix, excludePattern string, transfers, maxAttempts int, logFile string) error {
+	if err := AssertMaxFileSize(localDir, MaxSinglePartBytes); err != nil {
+		return err
+	}
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	remotePath := u.remotePath(destPrefix)
+
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		err := u.runRcloneCopy(ctx, localDir, remotePath, excludePattern, transfers, logFile)
+		if err == nil {
+			return nil
+		}
+		u.logger.Warn("rclone copy attempt failed", "attempt", attempt, "max", maxAttempts, "error", err)
+		if attempt < maxAttempts {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Duration(attempt) * 5 * time.Second):
+			}
+		}
+	}
+	return fmt.Errorf("rclone copy failed after %d attempts", maxAttempts)
+}
+
+func (u *Uploader) runRcloneCopy(ctx context.Context, localDir, remotePath, excludePattern string, transfers int, logFile string) error {
+	if transfers <= 0 {
+		transfers = 4
+	}
+	args := []string{
+		"copy",
+		localDir,
+		remotePath,
+		"--transfers", fmt.Sprintf("%d", transfers),
+		"--checkers", "8",
+		"--s3-upload-cutoff", "128M",
+		"--s3-no-check-bucket",
+		"--fast-list",
+		"-v",
+		"--stats", "15s",
+	}
+	if excludePattern != "" {
+		args = append(args, "--exclude", excludePattern)
+	}
+	if logFile != "" {
+		args = append(args, "--log-file", logFile)
+	}
+
+	cmd := exec.CommandContext(ctx, "rclone", args...)
+	cmd.Env = append(os.Environ(), "RCLONE_CONFIG="+u.configPath)
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("rclone copy stdout pipe: %w", err)
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return fmt.Errorf("rclone copy stderr pipe: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("rclone copy start: %w", err)
+	}
+
+	go func() {
+		scanner := bufio.NewScanner(stdout)
+		for scanner.Scan() {
+			u.logger.Debug("rclone copy", "out", scanner.Text())
+		}
+	}()
+	go func() {
+		scanner := bufio.NewScanner(stderr)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if strings.Contains(line, "ERROR") || strings.Contains(line, "error") {
+				u.logger.Warn("rclone copy", "err", line)
+			} else {
+				u.logger.Debug("rclone copy", "err", line)
+			}
+		}
+	}()
+
+	if err := cmd.Wait(); err != nil {
+		return fmt.Errorf("rclone copy exit: %w", err)
+	}
+	return nil
+}
+
+// CopyTo uploads a single file to destKey with retries (used for final manifest.json commit object).
+func (u *Uploader) CopyTo(ctx context.Context, localPath, destKey string, maxAttempts int, logFile string) error {
+	info, err := os.Stat(localPath)
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", localPath, err)
+	}
+	if info.Size() > MaxSinglePartBytes {
+		return fmt.Errorf("file %s (%d bytes) exceeds single-part S3 limit of %d bytes", localPath, info.Size(), MaxSinglePartBytes)
+	}
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if err := u.UploadFile(ctx, localPath, destKey, logFile); err == nil {
+			return nil
+		}
+		u.logger.Warn("rclone copyto attempt failed", "key", destKey, "attempt", attempt, "max", maxAttempts, "error", err)
+		if attempt == maxAttempts {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(attempt) * 5 * time.Second):
+		}
+	}
+	return nil
 }
 
 // reStats matches rclone stats lines like:

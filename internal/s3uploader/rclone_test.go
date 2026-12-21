@@ -101,3 +101,26 @@ func TestParseRcloneETA(t *testing.T) {
 		}
 	}
 }
+
+func TestAssertMaxFileSize(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "v", "1080p"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	segPath := filepath.Join(dir, "v", "1080p", "seg_00000.m4s")
+	if err := os.WriteFile(segPath, make([]byte, 1024), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := AssertMaxFileSize(dir, 2048); err != nil {
+		t.Fatalf("expected nil for 1024 <= 2048, got %v", err)
+	}
+
+	err := AssertMaxFileSize(dir, 512)
+	if err == nil {
+		t.Fatal("expected error for 1024 > 512")
+	}
+	if !strings.Contains(err.Error(), "v/1080p/seg_00000.m4s") {
+		t.Errorf("expected relative path in error, got: %v", err)
+	}
+}
