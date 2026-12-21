@@ -30,7 +30,19 @@ const (
 	StageDone        Stage = "done"
 )
 
+type HLSAssetRecord struct {
+	AssetID     string
+	EpisodeID   string
+	Season      int
+	Episode     int
+	EpisodeSub  int
+	S3Prefix    string
+	MasterKey   string
+	ManifestKey string
+}
+
 type TaskState struct {
+	mu              sync.Mutex
 	TaskID          string
 	Stage           Stage
 	ProgressPct     float64
@@ -54,6 +66,52 @@ type TaskState struct {
 	// Selected holds torrent file indices the task will download/upload
 	// (honors claim file_paths; empty selection with a non-empty filter fails).
 	Selected map[int]bool
+
+	// Unified fMP4 HLS v7 compilation progress and completed catalog assets.
+	HLSEpisodesTotal  int
+	HLSEpisodesDone   int
+	HLSEpisodesFailed int
+	HLSAssets         []HLSAssetRecord
+}
+
+func (s *TaskState) Update(fn func(*TaskState)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fn(s)
+}
+
+func (s *TaskState) Snapshot() *TaskState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := &TaskState{
+		TaskID:            s.TaskID,
+		Stage:             s.Stage,
+		ProgressPct:       s.ProgressPct,
+		SpeedMbps:         s.SpeedMbps,
+		ETAMin:            s.ETAMin,
+		Message:           s.Message,
+		TorrentHash:       s.TorrentHash,
+		Files:             s.Files,
+		StartedAt:         s.StartedAt,
+		DownloadStart:     s.DownloadStart,
+		UploadStart:       s.UploadStart,
+		DownloadSeconds:   s.DownloadSeconds,
+		UploadSeconds:     s.UploadSeconds,
+		StreamFileIndex:   s.StreamFileIndex,
+		SegmentSize:       s.SegmentSize,
+		HLSEpisodesTotal:  s.HLSEpisodesTotal,
+		HLSEpisodesDone:   s.HLSEpisodesDone,
+		HLSEpisodesFailed: s.HLSEpisodesFailed,
+	}
+	if len(s.HLSAssets) > 0 {
+		cp.HLSAssets = make([]HLSAssetRecord, len(s.HLSAssets))
+		copy(cp.HLSAssets, s.HLSAssets)
+	}
+	if s.Stream != nil {
+		sp := *s.Stream
+		cp.Stream = &sp
+	}
+	return cp
 }
 
 type taskRunner struct {
@@ -69,16 +127,28 @@ type taskRunner struct {
 	items []uploadItem
 	// queue uploads files one at a time, starting in the download phase.
 	queue *uploadQueue
-	// queueErr / segErr / transcodeErr receive results of the background workers.
-	queueErr     chan error
-	segErr       chan error
-	transcodeErr chan error
+	// queueErr / segErr receive results of the background workers.
+	queueErr chan error
+	segErr   chan error
 	// filmOnS3 is closed when the primary video is fully uploaded to S3.
 	filmOnS3 chan struct{}
 	filmOnce sync.Once
-	// filmDownloaded is closed when the primary video file is fully on disk.
-	filmDownloaded chan struct{}
-	dlOnce         sync.Once
+
+	catalog *media.MediaCatalog
+	groups  []*media.EpisodeGroup
+
+	epLayouts  map[int][]stream.FileLayout
+	epEnqueued map[int]bool
+	epReadyCh  chan int
+	epClosed   bool
+	hlsDoneCh  chan error
+
+	capsOnce sync.Once
+	caps     transcode.Capabilities
+
+	compileFn    func(ctx context.Context, spec transcode.EpisodeSpec) (*transcode.CompileResult, error)
+	uploadDirFn  func(ctx context.Context, localDir, destPrefix, excludePattern string, transfers int, maxAttempts int, logFile string) error
+	uploadFileFn func(ctx context.Context, localPath, destKey string, maxAttempts int, logFile string) error
 }
 
 func newTaskRunner(cfg *config.Config, bc *backend.Client, qc *qbit.Client, up *s3uploader.Uploader, task *backend.Task, state *TaskState, logger *slog.Logger) *taskRunner {
@@ -168,6 +238,8 @@ func (tr *taskRunner) prepare(ctx context.Context) error {
 		sizes[i] = f.Size
 	}
 	cat := media.Classify(paths, sizes, tr.task.FilePaths)
+	tr.catalog = cat
+	tr.groups = cat.RankedGroups()
 	selected, primary := cat.SelectDownloadPriorities(false)
 
 	// Non-empty file_paths must match at least one torrent file; otherwise the
@@ -286,25 +358,52 @@ func describeGroups(cat *media.MediaCatalog) []map[string]any {
 			"episode": g.Key.Episode,
 			"year":    g.Key.MovieYear,
 		}
+		if g.Key.EpisodeSub != 0 {
+			item["episode_sub"] = g.Key.EpisodeSub
+		}
 		if g.Primary != nil {
 			item["primary_path"] = g.Primary.Path
 			item["primary_size"] = g.Primary.Size
 			item["primary_index"] = g.Primary.Index
+			if g.Primary.EpisodeEnd > 0 {
+				item["episode_end"] = g.Primary.EpisodeEnd
+			}
+		}
+		var alts []map[string]any
+		for _, av := range g.AltVideos {
+			alts = append(alts, map[string]any{
+				"path": av.Path, "size": av.Size, "language": string(av.Language), "flags": av.Flags,
+			})
 		}
 		var audios []map[string]any
 		for _, a := range g.ExternalAudio {
 			audios = append(audios, map[string]any{
 				"path": a.Path, "language": string(a.Language), "flags": a.Flags,
+				"studio": a.Studio, "track_name": a.TrackName,
 			})
 		}
 		var subs []map[string]any
 		for _, s := range g.Subtitles {
 			subs = append(subs, map[string]any{
 				"path": s.Path, "language": string(s.Language),
+				"sub_kind": s.SubKind, "track_name": s.TrackName,
 			})
 		}
+		var fonts []string
+		for _, f := range g.Fonts {
+			fonts = append(fonts, f.Path)
+		}
+		var artwork []map[string]any
+		for _, art := range g.Artwork {
+			artwork = append(artwork, map[string]any{
+				"path": art.Path, "role": art.ArtworkRole,
+			})
+		}
+		item["alt_videos"] = alts
 		item["external_audio"] = audios
 		item["subtitles"] = subs
+		item["fonts"] = fonts
+		item["artwork"] = artwork
 		out = append(out, item)
 	}
 	return out
@@ -365,16 +464,6 @@ func (tr *taskRunner) signalFilmOnS3() {
 	})
 }
 
-// signalFilmDownloaded marks the primary video fully on disk — the HLS
-// ladder may start building from it.
-func (tr *taskRunner) signalFilmDownloaded() {
-	tr.dlOnce.Do(func() {
-		if tr.filmDownloaded != nil {
-			close(tr.filmDownloaded)
-		}
-	})
-}
-
 func (tr *taskRunner) download(ctx context.Context) error {
 	tr.state.Stage = StageDownloading
 	tr.state.DownloadStart = time.Now()
@@ -387,18 +476,18 @@ func (tr *taskRunner) download(ctx context.Context) error {
 	// Background workers start right away:
 	//   - uploadQueue: files go up one at a time ("по очереди") in priority
 	//     order as soon as each file is fully downloaded — in parallel with
-	//     segment uploads;
+	//     segment uploads and fMP4 HLS compilation;
 	//   - segmentLoop: progressive segment upload of the primary video, which
-	//     keeps running until the film is fully on S3.
+	//     keeps running until the film is fully on S3;
+	//   - unified fMP4 HLS v7 compiler: compiles each episode in RankedGroups()
+	//     as soon as its files finish downloading and uploads via rclone copy + HLSComplete.
 	destPrefix := "users/" + tr.task.TaskID + "/"
 	logFile := filepath.Join(tr.cfg.StateDir, "rclone.log")
 	su := newStreamUploader(tr.uploader, destPrefix, tr.cfg.StreamSegmentSize, logFile, tr.logger)
 	tr.queue = newUploadQueue(tr.uploader, destPrefix, logFile, tr.items, tr.state, tr.logger)
 	tr.filmOnS3 = make(chan struct{})
-	tr.filmDownloaded = make(chan struct{})
 	tr.queueErr = make(chan error, 1)
 	tr.segErr = make(chan error, 1)
-	tr.transcodeErr = make(chan error, 1)
 
 	tr.queue.onUploaded = func(it uploadItem) {
 		if it.FileIndex == tr.state.StreamFileIndex {
@@ -414,18 +503,6 @@ func (tr *taskRunner) download(ctx context.Context) error {
 		tr.segErr <- nil
 	}
 
-	// HLS ladder (ABR): starts as soon as the primary video is on disk and
-	// runs in parallel with downloads and uploads.
-	ladderEnabled := tr.cfg.TranscodeEnabled && streamEnabled && tr.state.Selected[tr.state.StreamFileIndex]
-	if ladderEnabled {
-		go func() { tr.transcodeErr <- tr.ladderWorker(ctx, logFile) }()
-	} else {
-		if tr.cfg.TranscodeEnabled {
-			tr.logger.Warn("hls ladder disabled: no primary video file selected")
-		}
-		tr.transcodeErr <- nil
-	}
-
 	go func() {
 		err := tr.queue.run(ctx)
 		if err == nil {
@@ -434,6 +511,9 @@ func (tr *taskRunner) download(ctx context.Context) error {
 		}
 		tr.queueErr <- err
 	}()
+
+	tr.startHLSWorker(ctx)
+	defer tr.stopHLSWorker(false)
 
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
@@ -458,13 +538,14 @@ func (tr *taskRunner) download(ctx context.Context) error {
 				return fmt.Errorf("torrent disappeared")
 			}
 
-			tr.state.ProgressPct = torrent.Progress * 100
-			tr.state.SpeedMbps = float64(torrent.DlSpeed) / (1024 * 1024)
-
-			if torrent.Size > 0 && torrent.DlSpeed > 0 {
-				remaining := float64(torrent.Size-int64(float64(torrent.Size)*torrent.Progress)) / float64(torrent.DlSpeed)
-				tr.state.ETAMin = int(math.Ceil(remaining / 60))
-			}
+			tr.state.Update(func(s *TaskState) {
+				s.ProgressPct = torrent.Progress * 100
+				s.SpeedMbps = float64(torrent.DlSpeed) / (1024 * 1024)
+				if torrent.Size > 0 && torrent.DlSpeed > 0 {
+					remaining := float64(torrent.Size-int64(float64(torrent.Size)*torrent.Progress)) / float64(torrent.DlSpeed)
+					s.ETAMin = int(math.Ceil(remaining / 60))
+				}
+			})
 
 			if torrent.Downloaded > lastDownloaded {
 				lastDownloaded = torrent.Downloaded
@@ -483,22 +564,40 @@ func (tr *taskRunner) download(ctx context.Context) error {
 					}
 				}
 				tr.queue.SetReady(ready)
-				for _, idx := range ready {
-					if idx == tr.state.StreamFileIndex {
-						tr.signalFilmDownloaded()
-						break
-					}
+			}
+
+			// Build piece layouts for per-episode HLS readiness once pieceSize is known
+			// (segmentLoop builds its own layout for progressive streaming).
+			if tr.epReadyCh != nil && tr.epLayouts == nil && len(tr.state.Files) > 0 {
+				pieceSize, perr := tr.qc.GetPieceSize(ctx, torrent.Hash)
+				if perr != nil {
+					tr.logger.Warn("hls: get piece size failed", "error", perr)
+				} else if pieceSize > 0 {
+					layouts := fileLayoutsFromQBit(tr.state.Files, pieceSize)
+					tr.epLayouts = buildEpisodeLayouts(tr.groups, layouts)
 				}
 			}
 
 			downloadDone := torrent.Progress >= 1.0 && !isActiveState(string(torrent.State))
 			if downloadDone {
-				tr.state.ProgressPct = 100
-				tr.state.DownloadSeconds = int(time.Since(tr.state.DownloadStart).Seconds())
+				tr.state.Update(func(s *TaskState) {
+					s.ProgressPct = 100
+					s.DownloadSeconds = int(time.Since(tr.state.DownloadStart).Seconds())
+				})
 				tr.queue.MarkAllReady()
-				tr.signalFilmDownloaded()
-				tr.logger.Info("download complete", "seconds", tr.state.DownloadSeconds)
+				// Enqueue all remaining playable episodes and drain HLS compilation before moving on.
+				if hlsErr := tr.stopHLSWorker(true); hlsErr != nil {
+					return &TaskError{Reason: fmt.Sprintf("hls compile/upload failed: %v", hlsErr), Permanent: false}
+				}
+				tr.logger.Info("download and hls compilation complete", "seconds", tr.state.Snapshot().DownloadSeconds)
 				return nil
+			}
+
+			// Check if any episode group has completed all its pieces to start HLS compilation early.
+			if tr.epReadyCh != nil && tr.epLayouts != nil {
+				if states, serr := tr.qc.GetPieceStates(ctx, torrent.Hash); serr == nil {
+					tr.enqueueReadyEpisodes(toPieceStates(states))
+				}
 			}
 		}
 	}
@@ -528,7 +627,7 @@ func (tr *taskRunner) segmentLoop(ctx context.Context, su *streamUploader) error
 				states, serr := tr.qc.GetPieceStates(ctx, tr.state.TorrentHash)
 				if serr == nil {
 					if sp, ferr := su.Finalize(ctx, tr.task.TaskID, *layout, toPieceStates(states)); ferr == nil && sp != nil {
-						tr.state.Stream = sp
+						tr.state.Update(func(s *TaskState) { s.Stream = sp })
 					} else if ferr != nil {
 						tr.logger.Warn("stream: finalize failed", "error", ferr)
 					}
@@ -587,7 +686,7 @@ func (tr *taskRunner) segmentLoop(ctx context.Context, su *streamUploader) error
 				tr.logger.Warn("stream: segment upload failed", "error", uerr)
 			}
 			if sp != nil {
-				tr.state.Stream = sp
+				tr.state.Update(func(s *TaskState) { s.Stream = sp })
 				uploadsNow := sp.SegmentsUploaded
 				if uploadsNow > lastSegUploads || sp.ContiguousBytes > lastContiguous {
 					tr.logger.Info("stream: progress",
@@ -624,59 +723,6 @@ func isActiveState(state string) bool {
 	}
 }
 
-// ladderWorker waits until the primary video is fully downloaded, then
-// builds the HLS quality ladder and uploads it under users/{task}/hls/.
-func (tr *taskRunner) ladderWorker(ctx context.Context, logFile string) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-tr.filmDownloaded:
-	}
-	return tr.buildLadder(ctx, logFile)
-}
-
-// buildLadder encodes the primary video into an HLS quality ladder
-// (240p–1080p segments + master.m3u8) and copies it to S3 in one rclone run.
-func (tr *taskRunner) buildLadder(ctx context.Context, logFile string) error {
-	src := ""
-	for _, f := range tr.state.Files {
-		if f.Index == tr.state.StreamFileIndex {
-			src = filepath.Join(tr.cfg.StagingDir, tr.task.TaskID, filepath.FromSlash(f.Name))
-			break
-		}
-	}
-	if src == "" {
-		return fmt.Errorf("primary video %d not among task files", tr.state.StreamFileIndex)
-	}
-
-	outRoot := filepath.Join(tr.cfg.StagingDir, tr.task.TaskID+".hls")
-	defer os.RemoveAll(outRoot)
-
-	plan, err := transcode.BuildPlan(src, outRoot, transcode.DefaultLadder(), transcode.Options{
-		FfmpegPath:     tr.cfg.FfmpegPath,
-		Encoder:        transcode.Encoder(tr.cfg.TranscodeEncoder),
-		SegmentSeconds: tr.cfg.TranscodeSegmentSec,
-	})
-	if err != nil {
-		return err
-	}
-
-	start := time.Now()
-	if err := plan.Execute(ctx); err != nil {
-		return err
-	}
-	if err := tr.uploader.UploadDir(ctx, outRoot, "users/"+tr.task.TaskID+"/", 3, logFile); err != nil {
-		return fmt.Errorf("upload ladder: %w", err)
-	}
-
-	tr.logger.Info("hls ladder ready",
-		"rungs", len(plan.Steps),
-		"seconds", int(time.Since(start).Seconds()),
-		"s3_prefix", "users/"+tr.task.TaskID+"/hls/",
-	)
-	return nil
-}
-
 func (tr *taskRunner) upload(ctx context.Context) error {
 	tr.state.Stage = StageUploading
 	tr.state.UploadStart = time.Now()
@@ -694,10 +740,6 @@ func (tr *taskRunner) upload(ctx context.Context) error {
 	// The segment loop exits right after the film lands on S3 (finalize).
 	if err := <-tr.segErr; err != nil && !errors.Is(err, context.Canceled) {
 		tr.logger.Warn("segment loop ended with error", "error", err)
-	}
-	// Non-fatal: the source file is already on S3, VOD playback works.
-	if err := <-tr.transcodeErr; err != nil && !errors.Is(err, context.Canceled) {
-		tr.logger.Warn("hls ladder failed", "error", err)
 	}
 
 	tr.state.UploadSeconds = tr.queue.Seconds()
@@ -771,4 +813,399 @@ func (e *TaskError) Error() string {
 
 func relativePath(name string) string {
 	return strings.TrimPrefix(name, "/")
+}
+
+func (tr *taskRunner) shouldCompileHLS() bool {
+	if tr.cfg == nil || !tr.cfg.TranscodeEnabled {
+		return false
+	}
+	if tr.cfg.WorkerHLSEnabled {
+		return true
+	}
+	return tr.task != nil && tr.task.HLS != nil && tr.task.HLS.Enabled
+}
+
+func (tr *taskRunner) isCatalogHLS() bool {
+	return tr.cfg == nil || !strings.EqualFold(strings.TrimSpace(tr.cfg.HLSLayout), "legacy")
+}
+
+func (tr *taskRunner) detectCapabilities(ctx context.Context) transcode.Capabilities {
+	tr.capsOnce.Do(func() {
+		ff := tr.cfg.FFmpegPath
+		fp := tr.cfg.FFprobePath
+		if ff == "" {
+			ff = "ffmpeg"
+		}
+		if fp == "" {
+			fp = "ffprobe"
+		}
+		tr.caps = transcode.DetectCapabilities(ctx, ff, fp)
+	})
+	return tr.caps
+}
+
+func (tr *taskRunner) startHLSWorker(ctx context.Context) {
+	if !tr.shouldCompileHLS() || len(tr.groups) == 0 {
+		return
+	}
+	tr.epReadyCh = make(chan int, len(tr.groups))
+	tr.hlsDoneCh = make(chan error, 1)
+	tr.epEnqueued = make(map[int]bool, len(tr.groups))
+	tr.epClosed = false
+
+	tr.state.Update(func(s *TaskState) {
+		s.HLSEpisodesTotal = len(tr.groups)
+		s.HLSEpisodesDone = 0
+		s.HLSEpisodesFailed = 0
+	})
+
+	go func() {
+		var firstErr error
+		for epIdx := range tr.epReadyCh {
+			if ctx.Err() != nil {
+				if firstErr == nil {
+					firstErr = ctx.Err()
+				}
+				continue
+			}
+			if err := tr.processEpisodeHLS(ctx, epIdx, tr.groups[epIdx]); err != nil {
+				tr.logger.Error("episode HLS compilation failed", "ep_idx", epIdx, "error", err)
+				tr.state.Update(func(s *TaskState) { s.HLSEpisodesFailed++ })
+				if firstErr == nil {
+					firstErr = err
+				}
+			}
+		}
+		tr.hlsDoneCh <- firstErr
+	}()
+}
+
+func (tr *taskRunner) stopHLSWorker(enqueueRemaining bool) error {
+	if tr.epReadyCh == nil || tr.epClosed {
+		return nil
+	}
+	if enqueueRemaining {
+		for i := range tr.groups {
+			if !tr.epEnqueued[i] {
+				tr.epEnqueued[i] = true
+				tr.epReadyCh <- i
+			}
+		}
+	}
+	tr.epClosed = true
+	close(tr.epReadyCh)
+	err := <-tr.hlsDoneCh
+	return err
+}
+
+func (tr *taskRunner) enqueueReadyEpisodes(states []stream.PieceState) {
+	if tr.epReadyCh == nil || tr.epClosed {
+		return
+	}
+	stagingRoot := filepath.Join(tr.cfg.StagingDir, tr.task.TaskID)
+	for epIdx, epLayouts := range tr.epLayouts {
+		if tr.epEnqueued[epIdx] || len(epLayouts) == 0 {
+			continue
+		}
+		allReady := true
+		for _, fl := range epLayouts {
+			fp := stream.BuildProgress(fl, states, tr.cfg.StreamSegmentSize, nil)
+			if !fp.Complete {
+				allReady = false
+				break
+			}
+			localPath := filepath.Join(stagingRoot, filepath.FromSlash(relativePath(fl.Path)))
+			if info, err := os.Stat(localPath); err != nil || info.Size() <= 0 {
+				allReady = false
+				break
+			}
+		}
+		if allReady {
+			tr.epEnqueued[epIdx] = true
+			tr.logger.Info("episode pieces complete, enqueueing HLS compile", "ep_idx", epIdx)
+			tr.epReadyCh <- epIdx
+		}
+	}
+}
+
+func buildEpisodeLayouts(groups []*media.EpisodeGroup, allLayouts []stream.FileLayout) map[int][]stream.FileLayout {
+	byIdx := make(map[int]stream.FileLayout, len(allLayouts))
+	for _, fl := range allLayouts {
+		byIdx[fl.Index] = fl
+	}
+	out := make(map[int][]stream.FileLayout, len(groups))
+	for epIdx, g := range groups {
+		var list []stream.FileLayout
+		seen := map[int]bool{}
+		add := func(m *media.FileMeta) {
+			if m == nil || seen[m.Index] {
+				return
+			}
+			if fl, ok := byIdx[m.Index]; ok {
+				seen[m.Index] = true
+				list = append(list, fl)
+			}
+		}
+		add(g.Primary)
+		for _, v := range g.AltVideos {
+			add(v)
+		}
+		for _, a := range g.ExternalAudio {
+			add(a)
+		}
+		for _, s := range g.Subtitles {
+			add(s)
+		}
+		for _, f := range g.Fonts {
+			add(f)
+		}
+		out[epIdx] = list
+	}
+	return out
+}
+
+func (tr *taskRunner) processEpisodeHLS(ctx context.Context, epIdx int, g *media.EpisodeGroup) error {
+	if g == nil || g.Primary == nil {
+		return nil
+	}
+	if tr.cfg.TranscodeUploadConcurrency <= 0 {
+		tr.cfg.TranscodeUploadConcurrency = 6
+	}
+
+	var epEnd int
+	if g.Primary.EpisodeEnd > 0 {
+		epEnd = g.Primary.EpisodeEnd
+	}
+	epTitle := episodeDisplayTitle(tr.task.MediaTitle, g)
+
+	var assetID, episodeID, s3Prefix, outDir string
+	if tr.isCatalogHLS() {
+		initResp, err := tr.bc.HLSInit(ctx, tr.task.TaskID, g.Key.Season, g.Key.Episode, epEnd, epTitle)
+		if err != nil {
+			return fmt.Errorf("hls init ep %d: %w", epIdx, err)
+		}
+		assetID = initResp.AssetID
+		episodeID = initResp.EpisodeID
+		s3Prefix = initResp.S3Prefix
+		outDir = filepath.Join(tr.cfg.StagingDir, tr.task.TaskID, "hls", assetID)
+	} else {
+		epSlug := fmt.Sprintf("ep_%03d", epIdx)
+		s3Prefix = fmt.Sprintf("users/%s/hls/%s/", tr.task.TaskID, epSlug)
+		outDir = filepath.Join(tr.cfg.StagingDir, tr.task.TaskID, "hls", epSlug)
+	}
+	defer os.RemoveAll(outDir)
+
+	spec := tr.buildEpisodeSpec(g, outDir)
+
+	tr.logger.Info("compiling episode to fMP4 HLS v7",
+		"ep_idx", epIdx,
+		"season", g.Key.Season,
+		"episode", g.Key.Episode,
+		"source", g.Primary.Path,
+		"s3_prefix", s3Prefix,
+	)
+
+	var res *transcode.CompileResult
+	var err error
+	if tr.compileFn != nil {
+		res, err = tr.compileFn(ctx, spec)
+	} else {
+		caps := tr.detectCapabilities(ctx)
+		spec.Capabilities = &caps
+		res, err = transcode.CompileEpisode(ctx, spec)
+	}
+	if err != nil {
+		return fmt.Errorf("compile ep %d: %w", epIdx, err)
+	}
+
+	logFile := filepath.Join(tr.cfg.StateDir, "rclone.log")
+	uploadDir := tr.uploadDirFn
+	if uploadDir == nil {
+		uploadDir = tr.uploader.CopyWithExclude
+	}
+	uploadFile := tr.uploadFileFn
+	if uploadFile == nil {
+		uploadFile = tr.uploader.CopyTo
+	}
+
+	// Upload all segments, init.mp4, playlists, subtitles, and sprites first (pre-flight <120 MiB enforced in CopyWithExclude).
+	if err := uploadDir(ctx, outDir, s3Prefix, "manifest.json", tr.cfg.TranscodeUploadConcurrency, 3, logFile); err != nil {
+		return fmt.Errorf("rclone copy ep %d: %w", epIdx, err)
+	}
+	// Upload manifest.json STRICTLY LAST.
+	manifestLocal := filepath.Join(outDir, "manifest.json")
+	manifestKey := joinS3Key(s3Prefix, "manifest.json")
+	if err := uploadFile(ctx, manifestLocal, manifestKey, 3, logFile); err != nil {
+		return fmt.Errorf("rclone copyto manifest ep %d: %w", epIdx, err)
+	}
+
+	if tr.isCatalogHLS() {
+		if _, err := tr.bc.HLSComplete(ctx, tr.task.TaskID, assetID, res.Manifest); err != nil {
+			return fmt.Errorf("hls complete ep %d: %w", epIdx, err)
+		}
+	}
+
+	rec := HLSAssetRecord{
+		AssetID:     assetID,
+		EpisodeID:   episodeID,
+		Season:      g.Key.Season,
+		Episode:     g.Key.Episode,
+		EpisodeSub:  g.Key.EpisodeSub,
+		S3Prefix:    s3Prefix,
+		MasterKey:   joinS3Key(s3Prefix, "master.m3u8"),
+		ManifestKey: manifestKey,
+	}
+	tr.state.Update(func(s *TaskState) {
+		s.HLSEpisodesDone++
+		s.HLSAssets = append(s.HLSAssets, rec)
+	})
+
+	tr.logger.Info("episode HLS published",
+		"ep_idx", epIdx,
+		"asset_id", assetID,
+		"season", g.Key.Season,
+		"episode", g.Key.Episode,
+		"variants", len(res.Manifest.Variants),
+		"audio_tracks", len(res.Manifest.AudioTracks),
+		"subtitle_tracks", len(res.Manifest.SubtitleTracks),
+	)
+	return nil
+}
+
+func (tr *taskRunner) buildEpisodeSpec(g *media.EpisodeGroup, outDir string) transcode.EpisodeSpec {
+	stagingRoot := filepath.Join(tr.cfg.StagingDir, tr.task.TaskID)
+	localFile := func(rel string) string {
+		return filepath.Join(stagingRoot, filepath.FromSlash(relativePath(rel)))
+	}
+
+	var extAudio []transcode.ExternalAudioInput
+	for _, av := range g.AltVideos {
+		extAudio = append(extAudio, transcode.ExternalAudioInput{
+			Path:       localFile(av.Path),
+			Language:   string(av.Language),
+			Flags:      av.Flags,
+			TrackName:  firstNonEmptyStr(av.TrackName, av.Studio),
+			IsAltVideo: true,
+		})
+	}
+	for _, a := range g.ExternalAudio {
+		extAudio = append(extAudio, transcode.ExternalAudioInput{
+			Path:       localFile(a.Path),
+			Language:   string(a.Language),
+			Flags:      a.Flags,
+			TrackName:  firstNonEmptyStr(a.TrackName, a.Studio),
+			IsAltVideo: false,
+		})
+	}
+
+	var extSubs []transcode.ExternalSubtitleInput
+	for _, s := range g.Subtitles {
+		extSubs = append(extSubs, transcode.ExternalSubtitleInput{
+			Path:      localFile(s.Path),
+			Language:  string(s.Language),
+			Flags:     s.Flags,
+			SubKind:   s.SubKind,
+			TrackName: s.TrackName,
+		})
+	}
+
+	var extFonts []string
+	for _, f := range g.Fonts {
+		extFonts = append(extFonts, localFile(f.Path))
+	}
+
+	var artwork []transcode.ArtworkInput
+	for _, art := range g.Artwork {
+		artwork = append(artwork, transcode.ArtworkInput{
+			Path: localFile(art.Path),
+			Role: art.ArtworkRole,
+		})
+	}
+
+	allowedLadder := []string(nil)
+	if tr.task != nil && tr.task.HLS != nil {
+		allowedLadder = tr.task.HLS.Ladder
+	}
+	segSec := tr.cfg.TranscodeSegmentSec
+	if tr.task != nil && tr.task.HLS != nil && tr.task.HLS.SegmentDurationSec >= 2 && tr.task.HLS.SegmentDurationSec <= 6 {
+		segSec = tr.task.HLS.SegmentDurationSec
+	}
+
+	return transcode.EpisodeSpec{
+		SourcePath:    localFile(g.Primary.Path),
+		MediaHint:     inferMediaHint(tr.catalog),
+		Title:         episodeDisplayTitle(tr.task.MediaTitle, g),
+		OutDir:        outDir,
+		AllowedLadder: allowedLadder,
+		ExternalAudio: extAudio,
+		ExternalSubs:  extSubs,
+		ExternalFonts: extFonts,
+		Artwork:       artwork,
+		Options: transcode.Options{
+			FFmpegPath:       tr.cfg.FFmpegPath,
+			FFprobePath:      tr.cfg.FFprobePath,
+			Encoder:          transcode.Encoder(tr.cfg.TranscodeEncoder),
+			Profile:          transcode.Profile(tr.cfg.TranscodeProfile),
+			SegmentSec:       segSec,
+			AudioBitrate:     tr.cfg.TranscodeAudioBitrate,
+			HEVC:             tr.cfg.TranscodeHEVC,
+			HasWebP:          strings.EqualFold(tr.cfg.TranscodeScrubFormat, "webp"),
+			IncludeHLSWebVTT: tr.cfg.TranscodeIncludeHLSWebVTT,
+			ScrubFormat:      tr.cfg.TranscodeScrubFormat,
+			WriteChecksums:   tr.cfg.TranscodeWriteChecksums,
+		},
+	}
+}
+
+func inferMediaHint(cat *media.MediaCatalog) string {
+	if cat == nil || cat.FirstPlayable() == nil || cat.FirstPlayable().Primary == nil {
+		return ""
+	}
+	g := cat.FirstPlayable()
+	if g.Primary.ReleaseGroup != "" && g.Key.Episode > 0 {
+		return "anime"
+	}
+	if g.Key.EpisodeSub != 0 {
+		return "anime"
+	}
+	return ""
+}
+
+func episodeDisplayTitle(mediaTitle string, g *media.EpisodeGroup) string {
+	mediaTitle = strings.TrimSpace(mediaTitle)
+	if g == nil {
+		return mediaTitle
+	}
+	if g.Key.Episode > 0 {
+		ep := fmt.Sprintf("S%02dE%02d", g.Key.Season, g.Key.Episode)
+		if g.Key.EpisodeSub > 0 {
+			ep += fmt.Sprintf(".%d", g.Key.EpisodeSub/10)
+		}
+		if mediaTitle != "" {
+			return mediaTitle + " " + ep
+		}
+		return ep
+	}
+	if g.Primary != nil && g.Primary.Name != "" {
+		return g.Primary.Name
+	}
+	return mediaTitle
+}
+
+func joinS3Key(prefix, rel string) string {
+	p := strings.ReplaceAll(prefix, "\\", "/")
+	p = strings.TrimPrefix(p, "/")
+	if p != "" && !strings.HasSuffix(p, "/") {
+		p += "/"
+	}
+	return p + strings.TrimPrefix(strings.ReplaceAll(rel, "\\", "/"), "/")
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }

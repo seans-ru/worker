@@ -155,9 +155,9 @@ func (e *Engine) heartbeatLoop(ctx context.Context) {
 
 func (e *Engine) sendHeartbeats(ctx context.Context) error {
 	e.mu.Lock()
-	snapshot := make(map[string]*TaskState, len(e.activeTasks))
-	for k, v := range e.activeTasks {
-		snapshot[k] = v
+	snapshot := make([]*TaskState, 0, len(e.activeTasks))
+	for _, s := range e.activeTasks {
+		snapshot = append(snapshot, s.Snapshot())
 	}
 	e.mu.Unlock()
 
@@ -240,7 +240,7 @@ func (e *Engine) ActiveTasks() []TaskState {
 	defer e.mu.Unlock()
 	states := make([]TaskState, 0, len(e.activeTasks))
 	for _, s := range e.activeTasks {
-		states = append(states, *s)
+		states = append(states, *s.Snapshot())
 	}
 	return states
 }
