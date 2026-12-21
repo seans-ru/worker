@@ -363,3 +363,221 @@ func TestGroupLevel(t *testing.T) {
 		t.Errorf("levels: %d %d %d", GroupLevel(0), GroupLevel(1), GroupLevel(2))
 	}
 }
+
+func TestAnimeEpisodePatterns(t *testing.T) {
+	tests := []struct {
+		name       string
+		path       string
+		wantSeries bool
+		wantS      int
+		wantE      int
+		wantSub    int
+		wantVer    int
+		wantEnd    int
+		wantYear   int
+		wantGroup  string
+	}{
+		{
+			name:       "fansub standard dash",
+			path:       "[SubsPlease] Sousou no Frieren - 01 (1080p) [A1B2C3D4].mkv",
+			wantSeries: true, wantS: 1, wantE: 1, wantGroup: "SubsPlease",
+		},
+		{
+			name:       "anime v2",
+			path:       "[Judas] Steins;Gate - 01v2 [1080p].mkv",
+			wantSeries: true, wantS: 1, wantE: 1, wantVer: 2, wantGroup: "Judas",
+		},
+		{
+			name:       "anime fractional .5",
+			path:       "[Group] Title - 01.5 [1080p].mkv",
+			wantSeries: true, wantS: 1, wantE: 1, wantSub: 50, wantGroup: "Group",
+		},
+		{
+			name:       "bare numeric episode",
+			path:       "01.mkv",
+			wantSeries: true, wantS: 1, wantE: 1,
+		},
+		{
+			name:       "bare numeric episode with v2",
+			path:       "Season 2/03v2.mkv",
+			wantSeries: true, wantS: 2, wantE: 3, wantVer: 2,
+		},
+		{
+			name:       "bare numeric fractional episode",
+			path:       "01.5.mkv",
+			wantSeries: true, wantS: 1, wantE: 1, wantSub: 50,
+		},
+		{
+			name:       "dash with bracket year and 1080p does not break on 2024 or 1080p",
+			path:       "[Erai-raws] Frieren - 05 [2024] [1080p].mkv",
+			wantSeries: true, wantS: 1, wantE: 5, wantGroup: "Erai-raws",
+		},
+		{
+			name:       "dash multi-episode pack",
+			path:       "[Group] Title - 01-02 [1080p].mkv",
+			wantSeries: true, wantS: 1, wantE: 1, wantEnd: 2,
+		},
+		{
+			name:       "movie titled 300 with year must stay movie",
+			path:       "300.2006.1080p.BluRay.mkv",
+			wantSeries: false, wantYear: 2006,
+		},
+		{
+			name:       "movie titled 1917 must stay movie",
+			path:       "1917.2019.1080p.WEB-DL.mkv",
+			wantSeries: false, wantYear: 2019,
+		},
+		{
+			name:       "movie with dash year 2024 must stay movie",
+			path:       "Some Movie - 2024 [1080p].mkv",
+			wantSeries: false, wantYear: 2024,
+		},
+		{
+			name:       "bracket 1080p alone is not episode",
+			path:       "[1080p].mkv",
+			wantSeries: false,
+		},
+		{
+			name:       "bracket 2024 alone is not episode",
+			path:       "[2024].mkv",
+			wantSeries: false,
+		},
+		{
+			name:       "anime title containing Promised must not be secondary",
+			path:       "[SubsPlease] Yakusoku no Neverland - 01 [1080p].mkv",
+			wantSeries: true, wantS: 1, wantE: 1, wantGroup: "SubsPlease",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := ParsePath(tt.path, 1000, 0)
+			if m.Kind != KindVideo {
+				t.Fatalf("kind=%s want video", m.Kind)
+			}
+			if m.IsSecondary {
+				t.Errorf("unexpectedly flagged secondary: %+v", m)
+			}
+			if m.IsSeries != tt.wantSeries {
+				t.Fatalf("IsSeries=%v want %v (%+v)", m.IsSeries, tt.wantSeries, m)
+			}
+			if tt.wantSeries {
+				if m.Season != tt.wantS || m.Episode != tt.wantE {
+					t.Errorf("got S%02dE%02d want S%02dE%02d", m.Season, m.Episode, tt.wantS, tt.wantE)
+				}
+				if m.EpisodeSub != tt.wantSub {
+					t.Errorf("EpisodeSub=%d want %d", m.EpisodeSub, tt.wantSub)
+				}
+				if m.EpisodeVersion != tt.wantVer {
+					t.Errorf("EpisodeVersion=%d want %d", m.EpisodeVersion, tt.wantVer)
+				}
+				if m.EpisodeEnd != tt.wantEnd {
+					t.Errorf("EpisodeEnd=%d want %d", m.EpisodeEnd, tt.wantEnd)
+				}
+			} else if tt.wantYear > 0 && m.MovieYear != tt.wantYear {
+				t.Errorf("MovieYear=%d want %d", m.MovieYear, tt.wantYear)
+			}
+			if tt.wantGroup != "" && m.ReleaseGroup != tt.wantGroup {
+				t.Errorf("ReleaseGroup=%q want %q", m.ReleaseGroup, tt.wantGroup)
+			}
+		})
+	}
+}
+
+func TestNestedFoldersAndExtendedSecondaryFilter(t *testing.T) {
+	paths := []string{
+		"Frieren/[SubsPlease] Frieren - 01 [1080p].mkv",
+		"Frieren/[SubsPlease] Frieren - 01 [AniLibria] [1080p].mkv",
+		"Frieren/extra_clip.mkv",
+		"Frieren/1129381.mkv",
+		"Frieren/Trailers/teaser.mkv",
+		"Frieren/Bonus/promo.mkv",
+		"Frieren/NCOP1.mkv",
+		"Frieren/NCED2.mkv",
+		"Frieren/меню/menu.mkv",
+		"Frieren/сэмпл.mkv",
+		"Frieren/трейлер.mkv",
+		"Frieren/Voices/AniLibria/01.flac",
+		"Frieren/Озвучка/Studio Band/01.m4a",
+		"Frieren/Dub/English/01.ac3",
+		"Frieren/Subs/Rus [Full]/01.ass",
+		"Frieren/Subs/Eng_Signs/01.ass",
+		"Frieren/Sub/Russian/Forced/01.srt",
+		"Frieren/Fonts/NotoSans-Regular.ttf",
+		"Frieren/poster.jpg",
+		"Frieren/fanart.webp",
+		"Frieren/Season 1/season01.png",
+	}
+	// Primary is 1400 MiB; alt video is 1350 MiB; unnamed tiny clip is 30 MiB (< 8% of 1400 = 112 MiB).
+	sizes := make([]int64, len(paths))
+	for i := range sizes {
+		sizes[i] = 500 << 20
+	}
+	sizes[0] = 1400 << 20 // primary video
+	sizes[1] = 1350 << 20 // alt video (AniLibria cut)
+	sizes[2] = 30 << 20   // tiny unlabelled clip -> small-file heuristic < 8%
+
+	cat := Classify(paths, sizes, nil)
+	ranked := cat.RankedGroups()
+	if len(ranked) != 1 {
+		t.Fatalf("ranked groups=%d want 1 (secondary videos must not create playable groups)", len(ranked))
+	}
+
+	g := ranked[0]
+	if g.Primary == nil || g.Primary.Index != 0 {
+		t.Fatalf("primary=%+v want index 0", g.Primary)
+	}
+	if len(g.AltVideos) != 1 || g.AltVideos[0].Index != 1 {
+		t.Fatalf("AltVideos=%+v want [index 1]", g.AltVideos)
+	}
+
+	// Verify secondary filter caught all 9 secondary files (indices 2..10).
+	secIdx := map[int]bool{}
+	for _, s := range cat.Secondary {
+		secIdx[s.Index] = true
+	}
+	for want := 2; want <= 10; want++ {
+		if !secIdx[want] {
+			t.Errorf("expected index %d (%s) to be marked secondary", want, paths[want])
+		}
+	}
+
+	// Verify nested external audio parsing.
+	if len(g.ExternalAudio) != 3 {
+		t.Fatalf("ExternalAudio=%d want 3", len(g.ExternalAudio))
+	}
+	ani := g.ExternalAudio[0]
+	if ani.Language != LangRu || ani.Studio != "AniLibria" || !hasFlag(ani.Flags, FlagDub) {
+		t.Errorf("AniLibria audio meta=%+v", ani)
+	}
+	sb := g.ExternalAudio[1]
+	if sb.Language != LangRu || sb.Studio != "Studio Band" || !hasFlag(sb.Flags, FlagDub) {
+		t.Errorf("Studio Band audio meta=%+v", sb)
+	}
+	enDub := g.ExternalAudio[2]
+	if enDub.Language != LangEn || !hasFlag(enDub.Flags, FlagDub) {
+		t.Errorf("English dub audio meta=%+v", enDub)
+	}
+
+	// Verify nested subtitles.
+	if len(g.Subtitles) != 3 {
+		t.Fatalf("Subtitles=%d want 3", len(g.Subtitles))
+	}
+	if g.Subtitles[0].Language != LangRu || g.Subtitles[0].SubKind != "full" {
+		t.Errorf("Rus Full sub=%+v", g.Subtitles[0])
+	}
+	if g.Subtitles[1].Language != LangEn || g.Subtitles[1].SubKind != "signs" {
+		t.Errorf("Eng Signs sub=%+v", g.Subtitles[1])
+	}
+	if g.Subtitles[2].Language != LangRu || g.Subtitles[2].SubKind != "forced" {
+		t.Errorf("Rus Forced sub=%+v", g.Subtitles[2])
+	}
+
+	// Verify fonts and artwork attached to EpisodeGroup.
+	if len(g.Fonts) != 1 || g.Fonts[0].Kind != KindFont {
+		t.Errorf("Fonts=%+v want 1 font", g.Fonts)
+	}
+	if len(g.Artwork) != 3 {
+		t.Errorf("Artwork=%d want 3 (poster, fanart, season01)", len(g.Artwork))
+	}
+}
