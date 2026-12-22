@@ -451,9 +451,20 @@ func ExtractSubtitlesAndFonts(
 		}
 
 		var trackSize int64
-		for _, fname := range []string{"subtitles.ass", "subtitles.ssa", "subtitles.srt", "subtitles.vtt"} {
-			if info, err := os.Stat(filepath.Join(subDir, fname)); err == nil {
-				trackSize += info.Size()
+		if entries, derr := os.ReadDir(subDir); derr == nil {
+			for _, ent := range entries {
+				if ent.IsDir() {
+					continue
+				}
+				if info, err := ent.Info(); err == nil {
+					trackSize += info.Size()
+				}
+			}
+		} else {
+			for _, fname := range []string{"subtitles.ass", "subtitles.ssa", "subtitles.srt", "subtitles.vtt"} {
+				if info, err := os.Stat(filepath.Join(subDir, fname)); err == nil {
+					trackSize += info.Size()
+				}
 			}
 		}
 
@@ -649,6 +660,9 @@ func sanitizeSlug(s string) string {
 	out := strings.Trim(b.String(), "_-")
 	if len(out) > 48 {
 		out = out[:48]
+	}
+	if len(out) == 1 {
+		out = "t_" + out
 	}
 	return out
 }

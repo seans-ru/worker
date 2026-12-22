@@ -133,10 +133,18 @@ func RenderMasterPlaylist(pl MasterPlaylist) string {
 		}
 	}
 
-	// Compute actual audio bitrate to include in CODECS string (no hardcoded constant).
+	// Compute actual audio bitrate to include in CODECS string (preferring the default audio track).
 	audioCodec := ""
 	if hasAudio {
-		audioCodec = pl.Audio[0].Codecs
+		for _, a := range pl.Audio {
+			if a.IsDefault && a.Codecs != "" {
+				audioCodec = a.Codecs
+				break
+			}
+		}
+		if audioCodec == "" {
+			audioCodec = pl.Audio[0].Codecs
+		}
 		if audioCodec == "" {
 			audioCodec = "mp4a.40.2"
 		}

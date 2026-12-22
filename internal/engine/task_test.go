@@ -396,3 +396,35 @@ func TestEpisodeDisplayTitleAndJoinS3Key(t *testing.T) {
 		t.Errorf("joinS3Key slash=%q", got)
 	}
 }
+
+func TestBuildEpisodeSpec_RejectsPathTraversal(t *testing.T) {
+	tr := &taskRunner{
+		cfg:  &config.Config{StagingDir: t.TempDir()},
+		task: &backend.Task{TaskID: "tsk_safe", MediaTitle: "Show"},
+	}
+	g := &media.EpisodeGroup{
+		Key:     media.EpisodeKey{Season: 1, Episode: 1},
+		Primary: &media.FileMeta{Path: "Show/ep01.mkv", Name: "ep01.mkv"},
+		Subtitles: []*media.FileMeta{
+			{Path: "../../etc/passwd.srt", Language: "ru"},
+			{Path: "Subs/valid.srt", Language: "en"},
+		},
+		ExternalAudio: []*media.FileMeta{
+			{Path: "../outside.flac", Language: "ru"},
+		},
+		Fonts: []*media.FileMeta{
+			{Path: "../escape.ttf"},
+			{Path: "Fonts/ok.ttf"},
+		},
+	}
+	spec := tr.buildEpisodeSpec(g, t.TempDir())
+	if len(spec.ExternalSubs) != 1 || !strings.HasSuffix(spec.ExternalSubs[0].Path, filepath.FromSlash("Subs/valid.srt")) {
+		t.Errorf("expected only valid subtitle inside staging root, got %+v", spec.ExternalSubs)
+	}
+	if len(spec.ExternalAudio) != 0 {
+		t.Errorf("expected traversal audio to be dropped, got %+v", spec.ExternalAudio)
+	}
+	if len(spec.ExternalFonts) != 1 || !strings.HasSuffix(spec.ExternalFonts[0], filepath.FromSlash("Fonts/ok.ttf")) {
+		t.Errorf("expected only valid font inside staging root, got %+v", spec.ExternalFonts)
+	}
+}

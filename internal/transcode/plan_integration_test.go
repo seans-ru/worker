@@ -139,6 +139,12 @@ func TestCompileEpisode_RealFFmpegIntegration(t *testing.T) {
 	if len(m.Variants) != 1 {
 		t.Fatalf("variants=%d want 1", len(m.Variants))
 	}
+	if m.Variants[0].FPS <= 0 || m.Variants[0].FPS >= 240 {
+		t.Errorf("invalid post-probe variant FPS=%v (must be realistic < 240, not raw init.mp4 timescale)", m.Variants[0].FPS)
+	}
+	if m.Source.FPS <= 0 || m.Source.FPS >= 240 {
+		t.Errorf("invalid source FPS=%v", m.Source.FPS)
+	}
 	if len(m.AudioTracks) != 2 {
 		t.Fatalf("audio_tracks=%d want 2 (embedded + matching alt video; mismatched alt must be skipped)", len(m.AudioTracks))
 	}
@@ -365,5 +371,14 @@ func TestCompileEpisode_RealAnime10BitAndCancellation(t *testing.T) {
 		Capabilities: &caps,
 	}); err == nil {
 		t.Error("expected error for already-cancelled context")
+	}
+}
+
+func TestSanitizeFontFilename_AsciiSafe(t *testing.T) {
+	if got := sanitizeFontFilename("Мой Шрифт.ttf", 0); got != "font_000.ttf" {
+		t.Errorf("got %q want font_000.ttf", got)
+	}
+	if got := sanitizeFontFilename("NotoSans-Bold.TTF", 1); got != "NotoSans-Bold.ttf" {
+		t.Errorf("got %q want NotoSans-Bold.ttf", got)
 	}
 }

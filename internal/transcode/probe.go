@@ -185,9 +185,10 @@ func ProbeInitSegment(ctx context.Context, ffprobePath, initPath string) (*InitP
 		}
 	}
 
-	// For H.264 fMP4 init.mp4 alone, ffprobe reports level=-99 and omits profile/fps until a fragment
-	// is decoded. Probe concat:init.mp4|seg_00000.m4s if available so level/profile/fps are exact.
-	if res.Level <= 0 || res.Profile == "" || res.PixFmt == "" || res.FPS <= 0 {
+	// For H.264 fMP4 init.mp4 alone, ffprobe reports level=-99, omits profile/fps,
+	// and often emits the raw movie timescale (e.g. r_frame_rate="12288/1") instead of real FPS.
+	// Probe concat:init.mp4|seg_00000.m4s if available so level/profile/fps are exact.
+	if res.Level <= 0 || res.Profile == "" || res.PixFmt == "" || res.FPS <= 0 || res.FPS >= 240 {
 		seg0 := filepath.Join(filepath.Dir(initPath), "seg_00000.m4s")
 		if _, serr := os.Stat(seg0); serr == nil {
 			concatSpec := "concat:" + initPath + "|" + seg0
@@ -199,7 +200,7 @@ func ProbeInitSegment(ctx context.Context, ffprobePath, initPath string) (*InitP
 					if res.Level <= 0 && cRes.Level > 0 {
 						res.Level = cRes.Level
 					}
-					if res.FPS <= 0 {
+					if (res.FPS <= 0 || res.FPS >= 240) && cRes.FPS > 0 && cRes.FPS < 240 {
 						res.FPS = cRes.FPS
 					}
 					if res.PixFmt == "" {
@@ -602,8 +603,11 @@ func ParseInitProbe(data []byte) (*InitProbeResult, error) {
 		ColorPrimaries: s.ColorPrimaries,
 	}
 	fps := parseRate(s.AvgFrameRate)
-	if fps <= 0 {
+	if fps <= 0 || fps >= 240 {
 		fps = parseRate(s.RFrameRate)
+	}
+	if fps < 0 || fps >= 240 {
+		fps = 0
 	}
 	res.FPS = fps
 	return res, nil
@@ -612,6 +616,7 @@ func ParseInitProbe(data []byte) (*InitProbeResult, error) {
 func ProbeArgs(srcPath string) []string {
 	return []string{
 		"-v", "error",
+		"-protocol_whitelist", "file,pipe,crypto,data,concat",
 		"-print_format", "json",
 		"-show_format",
 		"-show_streams",
@@ -623,6 +628,7 @@ func ProbeArgs(srcPath string) []string {
 func ProbePacketsArgs(srcPath string) []string {
 	return []string{
 		"-v", "error",
+		"-protocol_whitelist", "file,pipe,crypto,data,concat",
 		"-select_streams", "v:0",
 		"-read_intervals", "%+25",
 		"-show_entries", "packet=pts_time,duration_time",
@@ -634,6 +640,7 @@ func ProbePacketsArgs(srcPath string) []string {
 func ProbeInitArgs(initPath string) []string {
 	return []string{
 		"-v", "error",
+		"-protocol_whitelist", "file,pipe,crypto,data,concat",
 		"-print_format", "json",
 		"-show_entries",
 		"stream=codec_type,codec_name,profile,level,codec_tag_string,width,height,r_frame_rate,avg_frame_rate,pix_fmt,channels,sample_rate,color_space,color_transfer,color_primaries",
@@ -796,15 +803,24 @@ func sanitizeFontFilename(name string, streamIndex int) string {
 	base := filepath.Base(strings.ReplaceAll(name, "\\", "/"))
 	base = strings.TrimSpace(base)
 	base = strings.Map(func(r rune) rune {
-		if r < 32 || strings.ContainsRune(`<>:"/\|?*`, r) {
-			return '_'
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_' {
+			return r
 		}
-		return r
+		return '_'
 	}, base)
-	if base == "" || base == "." || base == ".." {
-		return fmt.Sprintf("font_%03d.ttf", streamIndex)
+	ext := filepath.Ext(base)
+	stem := strings.TrimLeft(strings.TrimSuffix(base, ext), "._-")
+	if stem == "" {
+		extLower := strings.ToLower(ext)
+		if extLower != ".ttf" && extLower != ".otf" && extLower != ".ttc" && extLower != ".woff" && extLower != ".woff2" {
+			extLower = ".ttf"
+		}
+		return fmt.Sprintf("font_%03d%s", streamIndex, extLower)
 	}
-	return base
+	if ext != "" {
+		return stem + strings.ToLower(ext)
+	}
+	return stem + ".ttf"
 }
 
 func parseFloat(s string) float64 {

@@ -322,6 +322,9 @@ func (c *Client) HLSPresign(ctx context.Context, taskID string, items []HLSPresi
 		"task_id": taskID,
 		"items":   items,
 	}
+	if len(items) > 0 && items[0].AssetID != "" {
+		body["asset_id"] = items[0].AssetID
+	}
 	var resp struct {
 		UploadSlots []UploadSlot `json:"upload_slots"`
 		Slots       []UploadSlot `json:"slots"`
@@ -342,9 +345,28 @@ func (c *Client) HLSComplete(ctx context.Context, taskID, assetID string, manife
 		"asset_id": assetID,
 		"manifest": manifest,
 	}
-	var resp HLSCompleteResponse
-	if err := c.doAuthJSON(ctx, http.MethodPost, "/api/worker/hls/complete", body, &resp); err != nil {
+	var raw struct {
+		HLSCompleteResponse
+		Asset *struct {
+			AssetID        string `json:"asset_id,omitempty"`
+			EpisodeID      string `json:"episode_id,omitempty"`
+			TotalSizeBytes int64  `json:"total_size_bytes,omitempty"`
+		} `json:"asset,omitempty"`
+	}
+	if err := c.doAuthJSON(ctx, http.MethodPost, "/api/worker/hls/complete", body, &raw); err != nil {
 		return nil, fmt.Errorf("hls complete %s/%s: %w", taskID, assetID, err)
+	}
+	resp := raw.HLSCompleteResponse
+	if raw.Asset != nil {
+		if resp.AssetID == "" {
+			resp.AssetID = raw.Asset.AssetID
+		}
+		if resp.EpisodeID == "" {
+			resp.EpisodeID = raw.Asset.EpisodeID
+		}
+		if resp.TotalSizeBytes == 0 {
+			resp.TotalSizeBytes = raw.Asset.TotalSizeBytes
+		}
 	}
 	return &resp, nil
 }

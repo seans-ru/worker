@@ -228,7 +228,7 @@ func TestHLSInitPresignComplete(t *testing.T) {
 	if slots[0].Headers["Content-Type"] != "video/mp4" {
 		t.Errorf("expected Content-Type header, got %+v", slots[0].Headers)
 	}
-	if presignBody["task_id"] != "tsk_001" {
+	if presignBody["task_id"] != "tsk_001" || presignBody["asset_id"] != "asset-uuid-1" {
 		t.Errorf("unexpected HLSPresign request: %+v", presignBody)
 	}
 
@@ -244,6 +244,34 @@ func TestHLSInitPresignComplete(t *testing.T) {
 	}
 	if completeBody["asset_id"] != "asset-uuid-1" || completeBody["task_id"] != "tsk_001" {
 		t.Errorf("unexpected HLSComplete request: %+v", completeBody)
+	}
+
+	// Also verify decoding nested backend response {"ok": true, "asset": {...}, "published": true}.
+	mux.HandleFunc("POST /api/worker/hls/complete-nested", func(w http.ResponseWriter, r *http.Request) {
+		assertWorkerToken(t, r, "worker-tok")
+		respondJSON(w, map[string]any{
+			"ok":        true,
+			"published": true,
+			"asset": map[string]any{
+				"asset_id":         "asset-nested-1",
+				"episode_id":       "ep-nested-1",
+				"total_size_bytes": 999,
+			},
+		})
+	})
+	var nestedRaw struct {
+		HLSCompleteResponse
+		Asset *struct {
+			AssetID        string `json:"asset_id,omitempty"`
+			EpisodeID      string `json:"episode_id,omitempty"`
+			TotalSizeBytes int64  `json:"total_size_bytes,omitempty"`
+		} `json:"asset,omitempty"`
+	}
+	if err := c.doAuthJSON(context.Background(), http.MethodPost, "/api/worker/hls/complete-nested", map[string]any{}, &nestedRaw); err != nil {
+		t.Fatalf("nested complete decode: %v", err)
+	}
+	if nestedRaw.Asset == nil || nestedRaw.Asset.AssetID != "asset-nested-1" || nestedRaw.Asset.EpisodeID != "ep-nested-1" {
+		t.Errorf("unexpected nested asset decode: %+v", nestedRaw)
 	}
 }
 

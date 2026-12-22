@@ -191,6 +191,9 @@ func (tr *taskRunner) prepare(ctx context.Context) error {
 	tr.state.Message = "preparing task environment"
 
 	taskID := tr.task.TaskID
+	if taskID == "" || taskID == "." || taskID == ".." || strings.ContainsAny(taskID, `/\`) {
+		return fmt.Errorf("invalid task_id %q", taskID)
+	}
 	stagingPath := filepath.Join(tr.cfg.StagingDir, taskID)
 	savePath := filepath.Join(tr.cfg.QBitDownloads, taskID)
 
@@ -1073,15 +1076,25 @@ func (tr *taskRunner) processEpisodeHLS(ctx context.Context, epIdx int, g *media
 }
 
 func (tr *taskRunner) buildEpisodeSpec(g *media.EpisodeGroup, outDir string) transcode.EpisodeSpec {
-	stagingRoot := filepath.Join(tr.cfg.StagingDir, tr.task.TaskID)
+	stagingRoot := filepath.Clean(filepath.Join(tr.cfg.StagingDir, tr.task.TaskID))
 	localFile := func(rel string) string {
-		return filepath.Join(stagingRoot, filepath.FromSlash(relativePath(rel)))
+		cleaned := filepath.FromSlash(relativePath(rel))
+		full := filepath.Clean(filepath.Join(stagingRoot, cleaned))
+		relCheck, err := filepath.Rel(stagingRoot, full)
+		if err != nil || relCheck == "." || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
+			return ""
+		}
+		return full
 	}
 
 	var extAudio []transcode.ExternalAudioInput
 	for _, av := range g.AltVideos {
+		p := localFile(av.Path)
+		if p == "" {
+			continue
+		}
 		extAudio = append(extAudio, transcode.ExternalAudioInput{
-			Path:       localFile(av.Path),
+			Path:       p,
 			Language:   string(av.Language),
 			Flags:      av.Flags,
 			TrackName:  firstNonEmptyStr(av.TrackName, av.Studio),
@@ -1089,8 +1102,12 @@ func (tr *taskRunner) buildEpisodeSpec(g *media.EpisodeGroup, outDir string) tra
 		})
 	}
 	for _, a := range g.ExternalAudio {
+		p := localFile(a.Path)
+		if p == "" {
+			continue
+		}
 		extAudio = append(extAudio, transcode.ExternalAudioInput{
-			Path:       localFile(a.Path),
+			Path:       p,
 			Language:   string(a.Language),
 			Flags:      a.Flags,
 			TrackName:  firstNonEmptyStr(a.TrackName, a.Studio),
@@ -1100,8 +1117,12 @@ func (tr *taskRunner) buildEpisodeSpec(g *media.EpisodeGroup, outDir string) tra
 
 	var extSubs []transcode.ExternalSubtitleInput
 	for _, s := range g.Subtitles {
+		p := localFile(s.Path)
+		if p == "" {
+			continue
+		}
 		extSubs = append(extSubs, transcode.ExternalSubtitleInput{
-			Path:      localFile(s.Path),
+			Path:      p,
 			Language:  string(s.Language),
 			Flags:     s.Flags,
 			SubKind:   s.SubKind,
@@ -1111,15 +1132,19 @@ func (tr *taskRunner) buildEpisodeSpec(g *media.EpisodeGroup, outDir string) tra
 
 	var extFonts []string
 	for _, f := range g.Fonts {
-		extFonts = append(extFonts, localFile(f.Path))
+		if p := localFile(f.Path); p != "" {
+			extFonts = append(extFonts, p)
+		}
 	}
 
 	var artwork []transcode.ArtworkInput
 	for _, art := range g.Artwork {
-		artwork = append(artwork, transcode.ArtworkInput{
-			Path: localFile(art.Path),
-			Role: art.ArtworkRole,
-		})
+		if p := localFile(art.Path); p != "" {
+			artwork = append(artwork, transcode.ArtworkInput{
+				Path: p,
+				Role: art.ArtworkRole,
+			})
+		}
 	}
 
 	allowedLadder := []string(nil)

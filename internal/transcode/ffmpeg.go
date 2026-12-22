@@ -140,6 +140,7 @@ func VideoHLSArgs(p VideoHLSParams) ([]string, error) {
 
 	args := []string{
 		"-y", "-hide_banner", "-nostdin",
+		"-protocol_whitelist", "file,pipe",
 		"-i", p.SrcPath,
 		"-map", "0:v:0",
 		"-an", "-sn", "-dn",
@@ -434,6 +435,7 @@ func AudioHLSArgs(p AudioHLSParams) ([]string, error) {
 
 	args := []string{
 		"-y", "-hide_banner", "-nostdin",
+		"-protocol_whitelist", "file,pipe",
 		"-i", p.SrcPath,
 		"-map", mapSpec,
 		"-vn", "-sn", "-dn",
@@ -466,6 +468,7 @@ func SubtitleExtractArgs(srcPath string, subStreamIndex int, codecName, outPath 
 	}
 	return []string{
 		"-y", "-hide_banner", "-nostdin",
+		"-protocol_whitelist", "file,pipe",
 		"-i", srcPath,
 		"-map", fmt.Sprintf("0:s:%d", subStreamIndex),
 		"-vn", "-an", "-dn",
@@ -478,6 +481,7 @@ func SubtitleExtractArgs(srcPath string, subStreamIndex int, codecName, outPath 
 func SubtitleWebVTTArgs(inputSubPath, outVTTPath string) []string {
 	return []string{
 		"-y", "-hide_banner", "-nostdin",
+		"-protocol_whitelist", "file,pipe",
 		"-i", inputSubPath,
 		"-c:s", "webvtt",
 		outVTTPath,
@@ -489,6 +493,7 @@ func SubtitleWebVTTArgs(inputSubPath, outVTTPath string) []string {
 func FontExtractArgs(srcPath string, attachmentStreamIndex int, outPath string) []string {
 	return []string{
 		"-y", "-hide_banner", "-nostdin",
+		"-protocol_whitelist", "file,pipe",
 		fmt.Sprintf("-dump_attachment:%d", attachmentStreamIndex),
 		outPath,
 		"-i", srcPath,
@@ -507,7 +512,7 @@ func ScrubSpriteArgs(srcPath, outPattern string, intervalSec int, skipStartSec f
 	}
 
 	var args []string
-	args = append(args, "-y", "-hide_banner", "-nostdin")
+	args = append(args, "-y", "-hide_banner", "-nostdin", "-protocol_whitelist", "file,pipe")
 	if skipStartSec > 0 {
 		args = append(args, "-ss", fmt.Sprintf("%.3f", skipStartSec))
 	}
@@ -530,7 +535,7 @@ func ScrubSpriteArgs(srcPath, outPattern string, intervalSec int, skipStartSec f
 // PosterFrameArgs extracts a single episode preview poster frame as JPEG.
 func PosterFrameArgs(srcPath, outPath string, seekSec float64) []string {
 	var args []string
-	args = append(args, "-y", "-hide_banner", "-nostdin")
+	args = append(args, "-y", "-hide_banner", "-nostdin", "-protocol_whitelist", "file,pipe")
 	if seekSec > 0 {
 		args = append(args, "-ss", fmt.Sprintf("%.3f", seekSec))
 	}
@@ -550,6 +555,7 @@ func PosterFrameArgs(srcPath, outPath string, seekSec float64) []string {
 func RemuxFaststartArgs(srcPath, dstPath string) []string {
 	return []string{
 		"-y", "-hide_banner", "-nostdin",
+		"-protocol_whitelist", "file,pipe",
 		"-i", srcPath,
 		"-map", "0:v:0",
 		"-map", "0:a?",

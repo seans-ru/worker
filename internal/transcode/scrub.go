@@ -165,12 +165,14 @@ func GenerateScrub(
 		return nil, fmt.Errorf("generate scrub sprites: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 
-	// Verify at least sprite_000 exists and collect actual generated sprite keys.
+	// Verify at least sprite_000 exists and collect all generated sprite keys on disk.
 	var spriteKeys []string
-	for i := 0; i < params.SpriteCount; i++ {
+	for i := 0; i < 500; i++ {
 		name := fmt.Sprintf("sprite_%03d.%s", i, ext)
 		if info, err := os.Stat(filepath.Join(outPreviewDir, name)); err == nil && info.Size() > 0 {
 			spriteKeys = append(spriteKeys, "preview/"+name)
+		} else {
+			break
 		}
 	}
 	if len(spriteKeys) == 0 {

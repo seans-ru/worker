@@ -541,14 +541,22 @@ func CompileEpisode(ctx context.Context, spec EpisodeSpec) (*CompileResult, erro
 					continue
 				}
 				base := filepath.Base(art.Path)
-				role := art.Role
-				if role == "" {
-					role = "poster"
+				extLower := strings.ToLower(filepath.Ext(base))
+				if extLower != ".jpg" && extLower != ".jpeg" && extLower != ".png" && extLower != ".webp" {
+					continue
 				}
-				dstName := sanitizeSlug(role) + "_" + sanitizeSlug(strings.TrimSuffix(base, filepath.Ext(base))) + strings.ToLower(filepath.Ext(base))
+				role := sanitizeSlug(art.Role)
+				if role == "" {
+					role = "art"
+				}
+				stem := sanitizeSlug(strings.TrimSuffix(base, filepath.Ext(base)))
+				if stem == "" {
+					stem = "image"
+				}
+				dstName := role + "_" + stem + extLower
 				if err := os.WriteFile(filepath.Join(artDir, dstName), raw, 0o644); err == nil {
 					artworkMeta = append(artworkMeta, ManifestArtwork{
-						Role:      role,
+						Role:      art.Role,
 						Key:       "art/" + dstName,
 						SizeBytes: int64(len(raw)),
 					})
@@ -638,8 +646,11 @@ func CompileEpisode(ctx context.Context, spec EpisodeSpec) (*CompileResult, erro
 			width, height = rung.Width, rung.Height
 		}
 		fps := initProbe.FPS
-		if fps <= 0 {
+		if fps <= 0 || fps >= 240 {
 			fps = srcProbe.Video.FPS
+		}
+		if fps <= 0 || fps >= 240 {
+			fps = 24.0
 		}
 		codecs := initProbe.CodecString()
 		peakBps, avgBps, segCount, totalBytes := ComputeVariantBandwidths(vDir, pl, srcProbe.DurationSec, effectiveAudioBps, rung.MaxRateBps, rung.AvgRateBps)

@@ -83,6 +83,15 @@ func New(stateDir, s3AccessKey, s3SecretKey, s3Endpoint, s3Bucket, s3Region stri
 	return u, nil
 }
 
+func sanitizeConfigVal(v string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == 0 {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(v))
+}
+
 func (u *Uploader) generateConfig(stateDir, s3AccessKey, s3SecretKey, s3Endpoint, s3Region string) error {
 	config := fmt.Sprintf(`[seans]
 type = s3
@@ -93,7 +102,7 @@ endpoint = %s
 region = %s
 force_path_style = true
 acl = private
-`, s3AccessKey, s3SecretKey, s3Endpoint, s3Region)
+`, sanitizeConfigVal(s3AccessKey), sanitizeConfigVal(s3SecretKey), sanitizeConfigVal(s3Endpoint), sanitizeConfigVal(s3Region))
 
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir state dir: %w", err)
