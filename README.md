@@ -59,12 +59,12 @@ make compose-down && make compose-up
 | Способ | URL | Когда работает |
 |---|---|---|
 | Локально | `http://localhost:8080` | Всегда, сразу после `compose-up` |
-| По домену | `https://<WORKER_NAME>.w.seans.tedeshi.ru` | DNS `*.w.seans.tedeshi.ru` → IP машины + порт 443 |
+| По домену | `https://<WORKER_NAME>.w.seeans.ru` | DNS `*.w.seeans.ru` → IP машины + порт 443 |
 
 Домен формируется из `WORKER_NAME` в `.env`. Например, при `WORKER_NAME=home-pc`
-Web UI будет на `https://home-pc.w.seans.tedeshi.ru`.
+Web UI будет на `https://home-pc.w.seeans.ru`.
 
-Для доступа снаружи нужно, чтобы `*.w.seans.tedeshi.ru` резолвился в IP этой
+Для доступа снаружи нужно, чтобы `*.w.seeans.ru` резолвился в IP этой
 машины, и порты 80/443 были доступны (port forwarding / публичный IP / tunnel).
 
 ## Команды
@@ -83,7 +83,7 @@ Web UI будет на `https://home-pc.w.seans.tedeshi.ru`.
 |---|---|---|
 | `BACKEND_URL` | — | URL backend API (обязательно) |
 | `WORKER_REGISTER_TOKEN` | — | Общий секрет для register (обязательно) |
-| `WORKER_NAME` | hostname ОС | Имя воркера; также задаёт домен Web UI `<WORKER_NAME>.w.seans.tedeshi.ru` |
+| `WORKER_NAME` | hostname ОС | Имя воркера; также задаёт домен Web UI `<WORKER_NAME>.w.seeans.ru` |
 | `QBIT_URL` | `http://qbittorrent:8080` | Web API qBittorrent |
 | `QBIT_USER` | `admin` | Логин qBittorrent |
 | `QBIT_PASS` | — | Пароль qBittorrent (обязательно) |
