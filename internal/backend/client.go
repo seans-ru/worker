@@ -12,24 +12,58 @@ import (
 	"time"
 )
 
+type HLSTaskConfig struct {
+	Enabled            bool     `json:"enabled"`
+	SegmentDurationSec int      `json:"segment_duration_sec,omitempty"`
+	Ladder             []string `json:"ladder,omitempty"`
+	S3PrefixTemplate   string   `json:"s3_prefix_template,omitempty"`
+}
+
 // Task represents a claimed task from the backend.
 //
 // FilePaths is the claim-time file selection from POST /api/tasks:
 // empty means the full torrent; non-empty MUST limit which torrent files
 // this worker downloads and uploads (tolerant path match — see media.MatchSelected).
 type Task struct {
-	TaskID      string       `json:"task_id"`
-	Magnet      string       `json:"magnet"`
-	MediaTitle  string       `json:"media_title"`
-	FilePaths   []string     `json:"file_paths"`
-	UploadSlots []UploadSlot `json:"upload_slots"`
+	TaskID      string         `json:"task_id"`
+	Magnet      string         `json:"magnet"`
+	MediaID     string         `json:"media_id,omitempty"`
+	MediaTitle  string         `json:"media_title"`
+	FilePaths   []string       `json:"file_paths"`
+	UploadSlots []UploadSlot   `json:"upload_slots"`
+	HLS         *HLSTaskConfig `json:"hls,omitempty"`
 }
 
 type UploadSlot struct {
-	Path    string            `json:"path"`
-	S3Key   string            `json:"s3_key"`
-	PutURL  string            `json:"put_url"`
-	Headers map[string]string `json:"headers"`
+	AssetID     string            `json:"asset_id,omitempty"`
+	Path        string            `json:"path,omitempty"`
+	RelativeKey string            `json:"relative_key,omitempty"`
+	S3Key       string            `json:"s3_key"`
+	PutURL      string            `json:"put_url"`
+	Headers     map[string]string `json:"headers"`
+}
+
+type HLSInitResponse struct {
+	AssetID   string `json:"asset_id"`
+	EpisodeID string `json:"episode_id"`
+	S3Prefix  string `json:"s3_prefix"`
+}
+
+type HLSPresignItem struct {
+	AssetID     string `json:"asset_id"`
+	RelativeKey string `json:"relative_key"`
+	ContentType string `json:"content_type,omitempty"`
+	SizeBytes   int64  `json:"size_bytes,omitempty"`
+}
+
+type HLSCompleteResponse struct {
+	TaskID         string `json:"task_id,omitempty"`
+	AssetID        string `json:"asset_id,omitempty"`
+	EpisodeID      string `json:"episode_id,omitempty"`
+	Status         string `json:"status,omitempty"`
+	Published      bool   `json:"published,omitempty"`
+	MediaID        string `json:"media_id,omitempty"`
+	TotalSizeBytes int64  `json:"total_size_bytes,omitempty"`
 }
 
 type FileInfo struct {
@@ -132,7 +166,11 @@ func (c *Client) Register(ctx context.Context, name string) error {
 	c.reRegistered = false
 	c.mu.Unlock()
 
-	c.logger.Info("registered with backend", "token_prefix", token[:8]+"...")
+	prefix := token
+	if len(prefix) > 8 {
+		prefix = prefix[:8]
+	}
+	c.logger.Info("registered with backend", "token_prefix", prefix+"...")
 	return nil
 }
 
@@ -156,9 +194,14 @@ func (c *Client) Claim(ctx context.Context) (*Task, error) {
 	magnet, _ := resp["magnet"].(string)
 
 	media, _ := resp["media"].(map[string]any)
+	mediaID := ""
 	mediaTitle := ""
 	if media != nil {
 		mediaTitle, _ = media["title"].(string)
+		mediaID, _ = media["media_id"].(string)
+		if mediaID == "" {
+			mediaID, _ = media["id"].(string)
+		}
 	}
 
 	filePathsRaw, _ := resp["file_paths"].([]any)
@@ -169,11 +212,23 @@ func (c *Client) Claim(ctx context.Context) (*Task, error) {
 		}
 	}
 
+	var hlsCfg *HLSTaskConfig
+	if rawHLS, ok := resp["hls"]; ok && rawHLS != nil {
+		if data, err := json.Marshal(rawHLS); err == nil {
+			var parsed HLSTaskConfig
+			if err := json.Unmarshal(data, &parsed); err == nil {
+				hlsCfg = &parsed
+			}
+		}
+	}
+
 	return &Task{
 		TaskID:     taskID,
 		Magnet:     magnet,
+		MediaID:    mediaID,
 		MediaTitle: mediaTitle,
 		FilePaths:  filePaths,
+		HLS:        hlsCfg,
 	}, nil
 }
 
@@ -238,6 +293,82 @@ func (c *Client) Fail(ctx context.Context, taskID, reason string) error {
 		return fmt.Errorf("fail %s: %w", taskID, err)
 	}
 	return nil
+}
+
+// HLSInit initializes a catalog HLS asset for one episode of a claimed task.
+func (c *Client) HLSInit(ctx context.Context, taskID string, season, episode, episodeEnd int, title string) (*HLSInitResponse, error) {
+	body := map[string]any{
+		"task_id": taskID,
+		"season":  season,
+		"episode": episode,
+		"title":   title,
+	}
+	if episodeEnd > 0 {
+		body["episode_end"] = episodeEnd
+	}
+	var resp HLSInitResponse
+	if err := c.doAuthJSON(ctx, http.MethodPost, "/api/worker/hls/init", body, &resp); err != nil {
+		return nil, fmt.Errorf("hls init %s: %w", taskID, err)
+	}
+	if resp.AssetID == "" || resp.S3Prefix == "" {
+		return nil, fmt.Errorf("hls init %s: incomplete response (asset_id=%q s3_prefix=%q)", taskID, resp.AssetID, resp.S3Prefix)
+	}
+	return &resp, nil
+}
+
+// HLSPresign requests batch presigned PUT upload slots for files under an HLS asset prefix.
+func (c *Client) HLSPresign(ctx context.Context, taskID string, items []HLSPresignItem) ([]UploadSlot, error) {
+	body := map[string]any{
+		"task_id": taskID,
+		"items":   items,
+	}
+	if len(items) > 0 && items[0].AssetID != "" {
+		body["asset_id"] = items[0].AssetID
+	}
+	var resp struct {
+		UploadSlots []UploadSlot `json:"upload_slots"`
+		Slots       []UploadSlot `json:"slots"`
+	}
+	if err := c.doAuthJSON(ctx, http.MethodPost, "/api/worker/hls/presign", body, &resp); err != nil {
+		return nil, fmt.Errorf("hls presign %s: %w", taskID, err)
+	}
+	if len(resp.UploadSlots) > 0 {
+		return resp.UploadSlots, nil
+	}
+	return resp.Slots, nil
+}
+
+// HLSComplete reports a compiled and uploaded HLS episode manifest for backend verification and publish.
+func (c *Client) HLSComplete(ctx context.Context, taskID, assetID string, manifest any) (*HLSCompleteResponse, error) {
+	body := map[string]any{
+		"task_id":  taskID,
+		"asset_id": assetID,
+		"manifest": manifest,
+	}
+	var raw struct {
+		HLSCompleteResponse
+		Asset *struct {
+			AssetID        string `json:"asset_id,omitempty"`
+			EpisodeID      string `json:"episode_id,omitempty"`
+			TotalSizeBytes int64  `json:"total_size_bytes,omitempty"`
+		} `json:"asset,omitempty"`
+	}
+	if err := c.doAuthJSON(ctx, http.MethodPost, "/api/worker/hls/complete", body, &raw); err != nil {
+		return nil, fmt.Errorf("hls complete %s/%s: %w", taskID, assetID, err)
+	}
+	resp := raw.HLSCompleteResponse
+	if raw.Asset != nil {
+		if resp.AssetID == "" {
+			resp.AssetID = raw.Asset.AssetID
+		}
+		if resp.EpisodeID == "" {
+			resp.EpisodeID = raw.Asset.EpisodeID
+		}
+		if resp.TotalSizeBytes == 0 {
+			resp.TotalSizeBytes = raw.Asset.TotalSizeBytes
+		}
+	}
+	return &resp, nil
 }
 
 // Heartbeat sends progress for a single task.

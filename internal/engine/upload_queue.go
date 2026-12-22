@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"path"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -273,7 +275,12 @@ func (q *uploadQueue) uploadOne(ctx context.Context, item uploadItem, pos int) e
 		"source", item.LocalPath,
 	)
 
-	destKey := q.destPrefix + filepath.ToSlash(item.RelPath)
+	cleanRel := path.Clean("/" + filepath.ToSlash(item.RelPath))
+	cleanRel = strings.TrimPrefix(cleanRel, "/")
+	if cleanRel == "" || cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, "../") {
+		return fmt.Errorf("unsafe upload relative path %q", item.RelPath)
+	}
+	destKey := q.destPrefix + cleanRel
 	cb := func(st s3uploader.TransferStats) {
 		transferred := base + st.TransferredBytes
 		q.state.Message = fmt.Sprintf("uploading %d/%d: %s (%.1f%%)", pos, len(q.items), item.RelPath, st.Percent)

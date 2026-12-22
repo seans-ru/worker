@@ -2,126 +2,338 @@ package transcode
 
 import (
 	"fmt"
-	"path"
+	"math"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 )
 
-// AudioBitrateBits is the audio stream budget added to variant bandwidths.
-const AudioBitrateBits = 128_000
-
-// Variant is one rung as advertised in the master playlist.
-type Variant struct {
-	Rung        Rung
-	Width       int // 0 = unknown, RESOLUTION is omitted
-	Height      int
-	PeakBits    int // peak bandwidth, bits/s
-	AverageBits int
-}
-
-// NewVariant derives playlist bandwidths from the rung bitrates.
-// Width may be 0 when the source aspect ratio is not probed yet.
-func NewVariant(r Rung, width int) (Variant, error) {
-	avg, err := ParseBitrate(r.VideoBitrate)
-	if err != nil {
-		return Variant{}, err
-	}
-	peak, err := ParseBitrate(r.MaxRate)
-	if err != nil {
-		return Variant{}, err
-	}
-	return Variant{
-		Rung:        r,
-		Width:       width,
-		Height:      r.Height,
-		PeakBits:    peak + AudioBitrateBits,
-		AverageBits: avg + AudioBitrateBits,
-	}, nil
-}
-
-// ParseBitrate parses ffmpeg-style bitrate strings: "400k", "5M", "1200000".
-func ParseBitrate(s string) (int, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return 0, fmt.Errorf("bitrate: empty string")
-	}
-	mult := 1
-	switch s[len(s)-1] {
-	case 'k', 'K':
-		mult = 1000
-		s = s[:len(s)-1]
-	case 'm', 'M':
-		mult = 1000_000
-		s = s[:len(s)-1]
-	}
-	n, err := strconv.Atoi(s)
-	if err != nil || n <= 0 {
-		return 0, fmt.Errorf("bitrate: invalid value %q", s)
-	}
-	return n * mult, nil
-}
-
-// MasterPlaylist renders an HLS master playlist. Variants are sorted by
-// bandwidth ascending so players start from the cheap rungs.
-func MasterPlaylist(variants []Variant) (string, error) {
-	if len(variants) == 0 {
-		return "", fmt.Errorf("master playlist: no variants")
-	}
-	sorted := make([]Variant, len(variants))
-	copy(sorted, variants)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i].PeakBits < sorted[j].PeakBits })
-
-	var b strings.Builder
-	b.WriteString("#EXTM3U\n")
-	b.WriteString("#EXT-X-VERSION:3\n")
-	for _, v := range sorted {
-		if err := v.Rung.Validate(); err != nil {
-			return "", err
-		}
-		fmt.Fprintf(&b, "#EXT-X-STREAM-INF:BANDWIDTH=%d,AVERAGE-BANDWIDTH=%d", v.PeakBits, v.AverageBits)
-		if v.Width > 0 && v.Height > 0 {
-			fmt.Fprintf(&b, ",RESOLUTION=%dx%d", v.Width, v.Height)
-		}
-		b.WriteByte('\n')
-		fmt.Fprintf(&b, "%s/%s\n", v.Rung.Name, PlaylistName)
-	}
-	return b.String(), nil
-}
-
-// Object key layout inside a task's S3 prefix:
-//
-//	{destPrefix}hls/master.m3u8
-//	{destPrefix}hls/{rung}/index.m3u8
-//	{destPrefix}hls/{rung}/seg_00000.ts
 const (
-	MasterName   = "master.m3u8"
-	PlaylistName = "index.m3u8"
-	SegmentFmt   = "seg_%05d.ts"
-	hlsDir       = "hls"
+	AudioGroupID     = "audio"
+	SubtitlesGroupID = "subs"
 )
 
-// MasterKey is the S3 key of the master playlist.
-func MasterKey(destPrefix string) string {
-	return path.Join(destPrefix, hlsDir, MasterName)
+// MasterPlaylist defines the inputs for rendering an RFC 8216 fMP4 HLS v7 master.m3u8.
+type MasterPlaylist struct {
+	Variants  []PlaylistVariant
+	Audio     []AudioRendition
+	Subtitles []SubtitleRendition
 }
 
-// RungPrefix is the S3 key prefix of one rung's playlist and segments.
-func RungPrefix(destPrefix, rung string) string {
-	return path.Join(destPrefix, hlsDir, rung) + "/"
+type PlaylistVariant struct {
+	Name             string  // e.g. "240p", "1080p", "1080p_hevc"
+	URI              string  // relative: "v/1080p/index.m3u8"
+	Width            int     // post-probe width
+	Height           int     // post-probe height
+	BandwidthBps     int64   // peak bandwidth (video peak + actual audio bitrate)
+	AverageBandwidth int64   // average bandwidth (video avg + actual audio bitrate)
+	Codecs           string  // post-probe RFC 6381 video codec string, e.g. "avc1.640029"
+	FPS              float64 // post-probe FPS
 }
 
-// PlaylistKey is the S3 key of one rung's media playlist.
-func PlaylistKey(destPrefix, rung string) string {
-	return RungPrefix(destPrefix, rung) + PlaylistName
+type AudioRendition struct {
+	Slug      string
+	Name      string
+	Language  string
+	Channels  int
+	Codecs    string // e.g. "mp4a.40.2"
+	Bitrate   int64
+	IsDefault bool
+	URI       string // relative: "a/ru_dub/index.m3u8"
 }
 
-// SegmentName is the file name of segment i.
-func SegmentName(i int) string {
-	return fmt.Sprintf(SegmentFmt, i)
+type SubtitleRendition struct {
+	Slug      string
+	Name      string
+	Language  string
+	IsDefault bool
+	IsForced  bool
+	URI       string // relative: "subs/ru_full/index.m3u8" (empty omitted from master.m3u8)
 }
 
-// SegmentKey is the S3 key of segment i of one rung.
-func SegmentKey(destPrefix, rung string, i int) string {
-	return RungPrefix(destPrefix, rung) + SegmentName(i)
+// RenderMasterPlaylist renders a deterministic RFC 8216 #EXT-X-VERSION:7 master.m3u8.
+// Variants are sorted strictly by BANDWIDTH ascending. Exactly one audio track gets DEFAULT=YES.
+func RenderMasterPlaylist(pl MasterPlaylist) string {
+	var b strings.Builder
+	b.WriteString("#EXTM3U\n")
+	b.WriteString("#EXT-X-VERSION:7\n")
+	b.WriteString("#EXT-X-INDEPENDENT-SEGMENTS\n")
+
+	hasAudio := len(pl.Audio) > 0
+	hasSubs := false
+	for _, s := range pl.Subtitles {
+		if strings.TrimSpace(s.URI) != "" {
+			hasSubs = true
+			break
+		}
+	}
+
+	if hasAudio {
+		// Ensure exactly one audio track is marked DEFAULT=YES (first default, or index 0).
+		defaultIdx := -1
+		for i, a := range pl.Audio {
+			if a.IsDefault {
+				defaultIdx = i
+				break
+			}
+		}
+		if defaultIdx < 0 {
+			defaultIdx = 0
+		}
+
+		for i, a := range pl.Audio {
+			ch := a.Channels
+			if ch <= 0 {
+				ch = 2
+			}
+			lang := a.Language
+			if lang == "" {
+				lang = "und"
+			}
+			def := "NO"
+			if i == defaultIdx {
+				def = "YES"
+			}
+			b.WriteString("\n")
+			b.WriteString(fmt.Sprintf(
+				"#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"%s\",NAME=\"%s\",LANGUAGE=\"%s\",DEFAULT=%s,AUTOSELECT=YES,CHANNELS=\"%d\",URI=\"%s\"\n",
+				AudioGroupID, escapeM3U8Attr(a.Name), lang, def, ch, a.URI,
+			))
+		}
+	}
+
+	if hasSubs {
+		wroteSubHeader := false
+		for _, s := range pl.Subtitles {
+			if strings.TrimSpace(s.URI) == "" {
+				continue
+			}
+			if !wroteSubHeader {
+				b.WriteString("\n")
+				wroteSubHeader = true
+			}
+			lang := s.Language
+			if lang == "" {
+				lang = "und"
+			}
+			def := "NO"
+			if s.IsDefault {
+				def = "YES"
+			}
+			forced := "NO"
+			if s.IsForced {
+				forced = "YES"
+			}
+			b.WriteString(fmt.Sprintf(
+				"#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"%s\",NAME=\"%s\",LANGUAGE=\"%s\",DEFAULT=%s,AUTOSELECT=YES,FORCED=%s,URI=\"%s\"\n",
+				SubtitlesGroupID, escapeM3U8Attr(s.Name), lang, def, forced, s.URI,
+			))
+		}
+	}
+
+	// Compute actual audio bitrate to include in CODECS string (preferring the default audio track).
+	audioCodec := ""
+	if hasAudio {
+		for _, a := range pl.Audio {
+			if a.IsDefault && a.Codecs != "" {
+				audioCodec = a.Codecs
+				break
+			}
+		}
+		if audioCodec == "" {
+			audioCodec = pl.Audio[0].Codecs
+		}
+		if audioCodec == "" {
+			audioCodec = "mp4a.40.2"
+		}
+	}
+
+	variants := make([]PlaylistVariant, len(pl.Variants))
+	copy(variants, pl.Variants)
+	sort.SliceStable(variants, func(i, j int) bool {
+		if variants[i].BandwidthBps != variants[j].BandwidthBps {
+			return variants[i].BandwidthBps < variants[j].BandwidthBps
+		}
+		if variants[i].AverageBandwidth != variants[j].AverageBandwidth {
+			return variants[i].AverageBandwidth < variants[j].AverageBandwidth
+		}
+		return variants[i].Name < variants[j].Name
+	})
+
+	for _, v := range variants {
+		avg := v.AverageBandwidth
+		if avg <= 0 {
+			avg = v.BandwidthBps
+		}
+		bw := v.BandwidthBps
+		if bw < avg {
+			bw = avg
+		}
+		codecs := v.Codecs
+		if hasAudio && audioCodec != "" && codecs != "" {
+			codecs = codecs + "," + audioCodec
+		}
+		fps := v.FPS
+		if fps <= 0 {
+			fps = 24.0
+		}
+
+		b.WriteString("\n")
+		var attrs []string
+		attrs = append(attrs,
+			fmt.Sprintf("BANDWIDTH=%d", bw),
+			fmt.Sprintf("AVERAGE-BANDWIDTH=%d", avg),
+			fmt.Sprintf("RESOLUTION=%dx%d", v.Width, v.Height),
+			fmt.Sprintf("FRAME-RATE=%.3f", fps),
+		)
+		if codecs != "" {
+			attrs = append(attrs, fmt.Sprintf("CODECS=\"%s\"", codecs))
+		}
+		if hasAudio {
+			attrs = append(attrs, fmt.Sprintf("AUDIO=\"%s\"", AudioGroupID))
+		}
+		if hasSubs {
+			attrs = append(attrs, fmt.Sprintf("SUBTITLES=\"%s\"", SubtitlesGroupID))
+		}
+		attrs = append(attrs, "CLOSED-CAPTIONS=NONE")
+
+		b.WriteString("#EXT-X-STREAM-INF:" + strings.Join(attrs, ",") + "\n")
+		b.WriteString(v.URI + "\n")
+	}
+
+	return b.String()
+}
+
+func escapeM3U8Attr(s string) string {
+	s = strings.ReplaceAll(s, `"`, `'`)
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return strings.TrimSpace(s)
+}
+
+type MediaPlaylistInfo struct {
+	Version        int
+	TargetDuration int
+	HasMap         bool
+	InitURI        string
+	Segments       []SegmentEntry
+	HasEndlist     bool
+}
+
+type SegmentEntry struct {
+	URI         string
+	DurationSec float64
+}
+
+// ParseMediaPlaylist parses an RFC 8216 media playlist (v/*/index.m3u8 or a/*/index.m3u8).
+func ParseMediaPlaylist(content string) (*MediaPlaylistInfo, error) {
+	info := &MediaPlaylistInfo{}
+	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+	if len(lines) == 0 || strings.TrimSpace(lines[0]) != "#EXTM3U" {
+		return nil, fmt.Errorf("missing #EXTM3U header")
+	}
+
+	pendingDur := -1.0
+	for _, raw := range lines[1:] {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "#EXT-X-VERSION:"):
+			info.Version, _ = strconv.Atoi(strings.TrimPrefix(line, "#EXT-X-VERSION:"))
+		case strings.HasPrefix(line, "#EXT-X-TARGETDURATION:"):
+			info.TargetDuration, _ = strconv.Atoi(strings.TrimPrefix(line, "#EXT-X-TARGETDURATION:"))
+		case strings.HasPrefix(line, "#EXT-X-MAP:"):
+			info.HasMap = true
+			if idx := strings.Index(line, `URI="`); idx >= 0 {
+				rest := line[idx+5:]
+				if end := strings.IndexByte(rest, '"'); end >= 0 {
+					info.InitURI = rest[:end]
+				}
+			}
+		case strings.HasPrefix(line, "#EXTINF:"):
+			val := strings.TrimPrefix(line, "#EXTINF:")
+			if comma := strings.IndexByte(val, ','); comma >= 0 {
+				val = val[:comma]
+			}
+			if d, err := strconv.ParseFloat(strings.TrimSpace(val), 64); err == nil {
+				pendingDur = d
+			}
+		case line == "#EXT-X-ENDLIST":
+			info.HasEndlist = true
+		case strings.HasPrefix(line, "#"):
+			continue
+		default:
+			dur := pendingDur
+			if dur <= 0 {
+				dur = 4.0
+			}
+			info.Segments = append(info.Segments, SegmentEntry{
+				URI:         line,
+				DurationSec: dur,
+			})
+			pendingDur = -1.0
+		}
+	}
+	return info, nil
+}
+
+// ComputeVariantBandwidths derives real RFC 8216 peak and average bandwidths from generated
+// fMP4 segment sizes and actual audio bitrate (never using a hardcoded audio constant).
+func ComputeVariantBandwidths(variantDir string, pl *MediaPlaylistInfo, durationSec float64, audioBitrateBps, fallbackMaxBps, fallbackAvgBps int64) (peakBps, avgBps int64, segCount int, totalBytes int64) {
+	var maxSegBps float64
+	var totalDur float64
+	var count int
+
+	if pl != nil {
+		for _, seg := range pl.Segments {
+			info, err := os.Stat(filepath.Join(variantDir, filepath.FromSlash(seg.URI)))
+			if err != nil {
+				continue
+			}
+			count++
+			totalBytes += info.Size()
+			totalDur += seg.DurationSec
+			if seg.DurationSec > 0 {
+				segBps := float64(info.Size()*8) / seg.DurationSec
+				if segBps > maxSegBps {
+					maxSegBps = segBps
+				}
+			}
+		}
+	}
+
+	if totalDur <= 0 {
+		totalDur = durationSec
+	}
+	if totalDur <= 0 {
+		totalDur = 1.0
+	}
+
+	if maxSegBps > 0 {
+		peakBps = int64(math.Ceil(maxSegBps * 1.04)) // +4% RFC 8216 headroom
+	} else if fallbackMaxBps > 0 {
+		peakBps = fallbackMaxBps
+	} else {
+		peakBps = 500_000
+	}
+
+	if totalBytes > 0 {
+		avgBps = int64(math.Round(float64(totalBytes*8) / totalDur))
+	} else if fallbackAvgBps > 0 {
+		avgBps = fallbackAvgBps
+	} else {
+		avgBps = peakBps
+	}
+
+	// Cap advertised peak only if fallback is reasonable? No — never under-report actual peak.
+	peakBps += audioBitrateBps
+	avgBps += audioBitrateBps
+	if peakBps < avgBps {
+		peakBps = avgBps
+	}
+	return peakBps, avgBps, count, totalBytes
 }
