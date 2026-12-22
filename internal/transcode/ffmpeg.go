@@ -59,8 +59,8 @@ func (o Options) withDefaults() Options {
 	if o.Profile == "" {
 		o.Profile = ProfileSDR
 	}
-	if o.SegmentSec < 2 || o.SegmentSec > 6 {
-		o.SegmentSec = 4
+	if o.SegmentSec < 2 || o.SegmentSec > 12 {
+		o.SegmentSec = 8
 	}
 	if o.AudioBitrate == "" {
 		o.AudioBitrate = "160k"
@@ -107,8 +107,8 @@ func VideoHLSArgs(p VideoHLSParams) ([]string, error) {
 		}
 	}
 	segSec := p.SegmentSec
-	if segSec < 2 || segSec > 6 {
-		segSec = 4
+	if segSec < 2 || segSec > 12 {
+		segSec = 8
 	}
 	prof := p.Profile
 	if prof == "" || prof == ProfileAuto {
@@ -401,8 +401,8 @@ func AudioHLSArgs(p AudioHLSParams) ([]string, error) {
 		return nil, fmt.Errorf("audio HLS requires src and outDir")
 	}
 	segSec := p.SegmentSec
-	if segSec < 2 || segSec > 6 {
-		segSec = 4
+	if segSec < 2 || segSec > 30 {
+		segSec = 12
 	}
 	bitrate := p.Bitrate
 	if bitrate == "" {

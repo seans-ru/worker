@@ -142,7 +142,14 @@ func (t *tailBuffer) String() string {
 }
 
 func runFFmpegWithProgress(ctx context.Context, bin string, args []string, onProgress func(ProgressSample)) error {
+	return runFFmpegInDirWithProgress(ctx, bin, "", args, onProgress)
+}
+
+func runFFmpegInDirWithProgress(ctx context.Context, bin, dir string, args []string, onProgress func(ProgressSample)) error {
 	cmd := exec.CommandContext(ctx, bin, args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return fmt.Errorf("ffmpeg stdout pipe: %w", err)

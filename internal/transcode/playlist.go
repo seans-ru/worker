@@ -337,3 +337,126 @@ func ComputeVariantBandwidths(variantDir string, pl *MediaPlaylistInfo, duration
 	}
 	return peakBps, avgBps, count, totalBytes
 }
+
+// DefaultPackedChunkBytes is the maximum consolidated fMP4 chunk size (48 MiB < 120 MiB buckets.ru limit).
+const DefaultPackedChunkBytes int64 = 48 << 20
+
+// PackHLSStageByterange consolidates individual fMP4 .m4s segments inside stageDir into
+// one or more seg_00000.m4s, seg_00001.m4s files (each <= maxChunkBytes) and rewrites
+// index.m3u8 with RFC 8216 #EXT-X-BYTERANGE:<len>@<offset>. Returns media segment count.
+func PackHLSStageByterange(stageDir string, maxChunkBytes int64) (int, error) {
+	playlistPath := filepath.Join(stageDir, "index.m3u8")
+	initPath := filepath.Join(stageDir, "init.mp4")
+	if _, err := os.Stat(playlistPath); err != nil {
+		return 0, err
+	}
+	if _, err := os.Stat(initPath); err != nil {
+		return 0, err
+	}
+
+	rawBytes, err := os.ReadFile(playlistPath)
+	if err != nil {
+		return 0, err
+	}
+	lines := strings.Split(strings.ReplaceAll(string(rawBytes), "\r\n", "\n"), "\n")
+
+	var header []string
+	type segRef struct {
+		extinf string
+		name   string
+	}
+	var segs []segRef
+	var pendingExtinf string
+	sawByterange := false
+
+	for _, raw := range lines {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "#EXTINF:"):
+			pendingExtinf = line
+		case strings.HasPrefix(line, "#EXT-X-BYTERANGE:"):
+			sawByterange = true
+		case !strings.HasPrefix(line, "#") && strings.HasSuffix(line, ".m4s"):
+			segs = append(segs, segRef{extinf: pendingExtinf, name: line})
+			pendingExtinf = ""
+		case line == "#EXT-X-ENDLIST":
+			continue
+		case strings.HasPrefix(line, "#EXT-X-MAP:"):
+			continue
+		default:
+			header = append(header, line)
+		}
+	}
+
+	if sawByterange || len(segs) <= 1 {
+		return len(segs), nil
+	}
+
+	chunkLimit := maxChunkBytes
+	if chunkLimit < 1024 {
+		chunkLimit = 1024
+	}
+	if chunkLimit > 100<<20 {
+		chunkLimit = 100 << 20
+	}
+
+	outLines := make([]string, 0, len(header)+len(segs)*3+2)
+	outLines = append(outLines, header...)
+	outLines = append(outLines, `#EXT-X-MAP:URI="init.mp4"`)
+
+	chunkIdx := 0
+	var curBuf []byte
+	curName := fmt.Sprintf("seg_%05d.m4s", chunkIdx)
+	created := make(map[string]bool)
+	var srcNames []string
+
+	for _, seg := range segs {
+		data, rerr := os.ReadFile(filepath.Join(stageDir, filepath.FromSlash(seg.name)))
+		if rerr != nil {
+			return 0, fmt.Errorf("read segment %s: %w", seg.name, rerr)
+		}
+		if len(curBuf) > 0 && int64(len(curBuf))+int64(len(data)) > chunkLimit {
+			if werr := os.WriteFile(filepath.Join(stageDir, curName), curBuf, 0o644); werr != nil {
+				return 0, werr
+			}
+			created[curName] = true
+			chunkIdx++
+			curBuf = curBuf[:0]
+			curName = fmt.Sprintf("seg_%05d.m4s", chunkIdx)
+		}
+		offset := len(curBuf)
+		curBuf = append(curBuf, data...)
+		if seg.extinf != "" {
+			outLines = append(outLines, seg.extinf)
+		}
+		outLines = append(outLines, fmt.Sprintf("#EXT-X-BYTERANGE:%d@%d", len(data), offset))
+		outLines = append(outLines, curName)
+		srcNames = append(srcNames, seg.name)
+	}
+	if len(curBuf) > 0 {
+		if werr := os.WriteFile(filepath.Join(stageDir, curName), curBuf, 0o644); werr != nil {
+			return 0, werr
+		}
+		created[curName] = true
+	}
+	outLines = append(outLines, "#EXT-X-ENDLIST")
+
+	tmpM3U8 := playlistPath + ".tmp"
+	if err := os.WriteFile(tmpM3U8, []byte(strings.Join(outLines, "\n")+"\n"), 0o644); err != nil {
+		return 0, err
+	}
+	if err := os.Rename(tmpM3U8, playlistPath); err != nil {
+		_ = os.Remove(tmpM3U8)
+		return 0, err
+	}
+
+	for _, oldName := range srcNames {
+		if !created[oldName] {
+			_ = os.Remove(filepath.Join(stageDir, filepath.FromSlash(oldName)))
+		}
+	}
+	return len(segs), nil
+}

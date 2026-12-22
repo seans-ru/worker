@@ -344,7 +344,7 @@ func CompileEpisode(ctx context.Context, spec EpisodeSpec) (*CompileResult, erro
 				return nil, fmt.Errorf("build video args %s: %w", varName, err)
 			}
 			dur := srcProbe.DurationSec
-			err = runFFmpegWithProgress(ctx, opts.FFmpegPath, args, func(s ProgressSample) {
+			err = runFFmpegInDirWithProgress(ctx, opts.FFmpegPath, vDir, args, func(s ProgressSample) {
 				pct := 0.0
 				if dur > 0 {
 					pct = math.Min(100.0, (s.OutTimeSec/dur)*100.0)
@@ -483,11 +483,14 @@ func CompileEpisode(ctx context.Context, spec EpisodeSpec) (*CompileResult, erro
 			if err != nil {
 				return nil, fmt.Errorf("build audio args %s: %w", j.slug, err)
 			}
-			if err := runFFmpegWithProgress(ctx, opts.FFmpegPath, args, nil); err != nil {
+			if err := runFFmpegInDirWithProgress(ctx, opts.FFmpegPath, aDir, args, nil); err != nil {
 				return nil, fmt.Errorf("encode audio %s: %w", j.slug, err)
 			}
 			stageState.CompletedAudio[j.slug] = true
 			saveStageState(statePath, stageState)
+		}
+		if _, perr := PackHLSStageByterange(aDir, DefaultPackedChunkBytes); perr != nil {
+			return nil, fmt.Errorf("pack byterange a/%s: %w", j.slug, perr)
 		}
 	}
 
@@ -638,6 +641,13 @@ func CompileEpisode(ctx context.Context, spec EpisodeSpec) (*CompileResult, erro
 		initProbe, err := ProbeInitSegment(ctx, opts.FFprobePath, filepath.Join(vDir, "init.mp4"))
 		if err != nil {
 			return nil, fmt.Errorf("probe init.mp4 %s: %w", varName, err)
+		}
+		if _, perr := PackHLSStageByterange(vDir, DefaultPackedChunkBytes); perr != nil {
+			return nil, fmt.Errorf("pack byterange v/%s: %w", varName, perr)
+		}
+		pl, err = readMediaPlaylist(filepath.Join(vDir, "index.m3u8"))
+		if err != nil {
+			return nil, fmt.Errorf("re-read packed video playlist %s: %w", varName, err)
 		}
 
 		width := initProbe.Width
